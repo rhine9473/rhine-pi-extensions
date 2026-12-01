@@ -14,6 +14,8 @@
     "extensions": [
       "./extensions/ui/pi-ui-tool-fold",
       "./extensions/ui/pi-ui-user-card",
+      "./extensions/ui/pi-ui-system-cards",
+      "./extensions/ui/pi-ui-footer",
       "./extensions/ui/pi-ui-extension-manager",
       "./extensions/ui/pi-ui-smart-models",
       "./extensions/ui/pi-ui-sessions",

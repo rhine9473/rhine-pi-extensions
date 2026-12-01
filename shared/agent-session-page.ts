@@ -237,17 +237,17 @@ export class AgentSessionPage implements Component, Focusable {
 
   private rule(width: number, left = "", right = "") {
     const available = Math.max(1, width);
+    const bar = (n: number) => this.theme.fg("borderMuted", "─".repeat(Math.max(0, n)));
     const leftWidth = visibleWidth(left);
-    const rightWidth = visibleWidth(right);
-    if (!right || leftWidth + rightWidth + 2 > available) {
+    const paddedRight = right ? ` ${right} ${bar(1)}` : "";
+    const rightWidth = visibleWidth(paddedRight);
+    if (!paddedRight || leftWidth + rightWidth + 2 > available) {
       return truncateToWidth(
-        left + "─".repeat(Math.max(0, available - leftWidth)),
+        left + bar(Math.max(0, available - leftWidth)),
         available,
       );
     }
-    return (
-      left + "─".repeat(Math.max(1, available - leftWidth - rightWidth)) + right
-    );
+    return left + bar(Math.max(1, available - leftWidth - rightWidth)) + paddedRight;
   }
 
   render(width: number) {
@@ -262,13 +262,13 @@ export class AgentSessionPage implements Component, Focusable {
       // normal rendering will resume when the host gives us enough space.
       const summary = state
         ? `${state.status} · ${safeLine(state.title) || safeLine(state.id)}`
-        : "child is no longer tracked";
+        : "该子会话已结束";
       return [
         this.theme.fg(
           "dim",
-          `${configuredKeys(this.keybindings, "app.interrupt")} back · ${summary}`,
+          `${configuredKeys(this.keybindings, "app.interrupt")} 返回 · ${summary}`,
         ),
-        this.theme.fg("dim", "Resize terminal to read transcript"),
+        this.theme.fg("dim", "请拉宽终端窗口以查看内容"),
         state?.errorText
           ? this.theme.fg("error", safeLine(state.errorText))
           : "",
@@ -278,12 +278,12 @@ export class AgentSessionPage implements Component, Focusable {
     }
     if (!state) {
       const border = this.theme.fg(
-        "borderAccent",
+        "borderMuted",
         "─".repeat(Math.max(1, width)),
       );
       const lines = [
         border,
-        this.theme.fg("dim", "child is no longer tracked"),
+        this.theme.fg("dim", "该子会话已结束"),
       ];
       while (lines.length < height - 1) lines.push("");
       lines.push(border);
@@ -293,11 +293,11 @@ export class AgentSessionPage implements Component, Focusable {
     const now = Date.now();
     const title = safeLine(state.title) || state.id;
     const headerLeft =
-      this.theme.fg("borderAccent", "─ ") +
+      this.theme.fg("borderMuted", "─ ") +
       stateGlyph(state, this.theme, now) +
       " " +
       this.theme.fg("accent", this.theme.bold(title)) +
-      this.theme.fg("borderAccent", " ");
+      " ";
     const metadata = (state.metadata ?? [])
       .map((item) => (item ? safeLine(item) : ""))
       .filter(Boolean)
@@ -305,12 +305,13 @@ export class AgentSessionPage implements Component, Focusable {
     const dot = this.theme.fg("dim", " · ");
     while (
       metadata.length > 1 &&
-      visibleWidth(headerLeft) + visibleWidth(metadata.join(dot)) + 2 > width
+      visibleWidth(headerLeft) + visibleWidth(metadata.join(dot)) + 4 > width
     ) {
       metadata.shift();
     }
 
-    const chromeRows = 4;
+    const topGap = height >= 6 ? 1 : 0;
+    const chromeRows = 4 + topGap;
     const errorRows = state.errorText ? 1 : 0;
     const bodyHeight = Math.max(1, height - chromeRows);
     const transcriptCapacity = Math.max(1, bodyHeight - errorRows);
@@ -340,16 +341,17 @@ export class AgentSessionPage implements Component, Focusable {
         width,
         truncateToWidth(
           headerLeft,
-          Math.max(1, width - visibleWidth(metadata.join(dot)) - 2),
+          Math.max(1, width - visibleWidth(metadata.join(dot)) - 4),
         ),
         metadata.join(dot),
       ),
     ];
+    if (topGap > 0) lines.push("");
     const body: string[] = [];
     if (state.errorText) {
       body.push(
         truncateToWidth(
-          this.theme.fg("error", `error: ${safeLine(state.errorText)}`),
+          this.theme.fg("error", `错误: ${safeLine(state.errorText)}`),
           width,
         ),
       );
@@ -359,7 +361,7 @@ export class AgentSessionPage implements Component, Focusable {
       this.viewport.scrollTop + transcriptCapacity,
     );
     if (visible.length === 0) {
-      body.push(this.theme.fg("dim", state.emptyText ?? "waiting for output…"));
+      body.push(this.theme.fg("dim", state.emptyText ?? "等待输出…"));
     } else {
       body.push(...visible);
     }
@@ -379,8 +381,8 @@ export class AgentSessionPage implements Component, Focusable {
     const overflowNote = [
       state.status === "running"
         ? this.viewport.followingEnd
-          ? "following"
-          : "paused · End/G to follow"
+          ? "自动跟随"
+          : "已暂停 · End/G 回到底部"
         : "",
       linesAbove > 0 ? `↑ ${linesAbove}` : "",
       linesBelow > 0 ? `↓ ${linesBelow}` : "",
@@ -390,29 +392,29 @@ export class AgentSessionPage implements Component, Focusable {
     lines.push(
       this.rule(
         width,
-        this.theme.fg("borderAccent", "─"),
+        this.theme.fg("borderMuted", "─"),
         overflowNote ? this.theme.fg("dim", overflowNote) : "",
       ),
     );
     const keys = (binding: Parameters<KeybindingsManager["getKeys"]>[0]) =>
       configuredKeys(this.keybindings, binding);
     const hints: ScreenHint[] = [];
-    hints.push([keys("app.interrupt"), "back"]);
-    if (this.source.abort) hints.push([keys("app.clear"), "abort run"]);
+    hints.push([keys("app.interrupt"), "返回"]);
+    if (this.source.abort) hints.push([keys("app.clear"), "中止运行"]);
     hints.push([
       keys("app.tools.expand"),
-      this.toolsExpanded ? "collapse tools" : "expand tools",
+      this.toolsExpanded ? "折叠工具" : "展开工具",
     ]);
     hints.push(
       [
         `${keys("tui.editor.cursorUp")}/${keys("tui.editor.cursorDown")}`,
-        "scroll",
+        "滚动",
       ],
-      [`${keys("tui.editor.pageUp")}/${keys("tui.editor.pageDown")}`, "page"],
-      ["g/G", "top/bottom"],
+      [`${keys("tui.editor.pageUp")}/${keys("tui.editor.pageDown")}`, "翻页"],
+      ["g/G", "顶部/底部"],
     );
     lines.push(hintLine(this.theme, hints, width));
-    lines.push(this.rule(width, this.theme.fg("borderAccent", "─")));
+    lines.push(this.rule(width, this.theme.fg("borderMuted", "─")));
     return lines.slice(0, height);
   }
 

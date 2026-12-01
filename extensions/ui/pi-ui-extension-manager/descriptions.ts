@@ -46,6 +46,8 @@ const openpi = {
 const persona = {
   'extensions/ui/pi-ui-tool-fold/index.ts': '把单次回复里的全部工具调用折叠成全宽透明圆角框，展示状态、目标、输出行数和耗时；按 Ctrl+O 展开完整详情。',
   'extensions/ui/pi-ui-user-card/index.ts': '把用户已发送消息的深蓝底条改成透明紫色 1px 圆角卡片（╭─ ❯ ─╮），透出终端毛玻璃效果。',
+  'extensions/ui/pi-ui-system-cards/index.ts': '把压缩摘要、分支摘要、技能调用与默认自定义消息的实心底块统一改成透明 1px 圆角卡片。',
+  'extensions/ui/pi-ui-footer/index.ts': '用官方 setFooter 替换底部状态栏为极简透明单行细线底栏，展示目录、分支、模型、细线上下文进度条与对话成本。',
   'extensions/ui/pi-ui-extension-manager/index.ts': '通过 /extension-manager 打开全屏中文管理器，集中浏览、搜索、启停、更新和卸载扩展与包。',
   'extensions/ui/pi-ui-smart-models/index.ts': '通过 /models、/m 或 Alt+M 按真实上游分组搜索和切换模型，自动记忆每个模型的思考等级。',
   'extensions/ui/pi-ui-sessions/index.ts': '通过 /sessions 打开双栏历史会话浏览器，支持实时对话与代码变更预览、删会话、切工作区和子代理。',
