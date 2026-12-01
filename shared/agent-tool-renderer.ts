@@ -79,6 +79,7 @@ interface ToolExecutionRecord {
   name: string;
   args: unknown;
   definition?: ToolDefinition;
+  startedAt?: number;
   executionStarted: boolean;
   argsComplete: boolean;
   result?: ToolResult;
@@ -120,14 +121,25 @@ function resultContent(value: unknown): ToolResult["content"] {
   });
 }
 
-function normalizeResult(value: unknown, isError: boolean): ToolResult {
+function normalizeResult(
+  value: unknown,
+  isError: boolean,
+  durationMs?: number,
+): ToolResult {
   const details =
     value && typeof value === "object"
       ? (value as { details?: unknown }).details
       : undefined;
+  const rawDuration =
+    value &&
+    typeof value === "object" &&
+    typeof (value as { durationMs?: unknown }).durationMs === "number"
+      ? (value as { durationMs: number }).durationMs
+      : durationMs;
   return {
     content: resultContent(value),
     ...(details === undefined ? {} : { details }),
+    ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
     isError,
   };
 }
@@ -176,6 +188,7 @@ export class AgentToolRenderLedger implements AgentToolRenderer {
         current.componentExpanded = undefined;
       }
       current.name = name;
+      current.startedAt ??= Date.now();
       if (current.args !== args) {
         current.args = args;
         current.component?.updateArgs(args);
@@ -192,6 +205,7 @@ export class AgentToolRenderLedger implements AgentToolRenderer {
       name,
       args,
       ...(definition ? { definition } : {}),
+      startedAt: Date.now(),
       executionStarted: true,
       argsComplete: true,
       isPartial: true,
@@ -204,6 +218,7 @@ export class AgentToolRenderLedger implements AgentToolRenderer {
       this.executions.set(toolId, {
         name,
         args,
+        startedAt: Date.now(),
         executionStarted: true,
         argsComplete: true,
         result: normalizeResult(result, false),
@@ -244,20 +259,26 @@ export class AgentToolRenderLedger implements AgentToolRenderer {
     ) {
       return;
     }
-    current.result = normalizeResult(result, isError);
+    const durationMs =
+      current.startedAt === undefined
+        ? undefined
+        : Math.max(0, Date.now() - current.startedAt);
+    current.result = normalizeResult(result, isError, durationMs);
     current.resultSource = result;
     current.isPartial = false;
     current.component?.updateResult(current.result, false);
   }
 
-  renderTool(request: AgentToolRenderRequest, width: number) {
-    const execution = this.executions.get(request.toolId);
-    if (!execution || execution.name !== request.name) return undefined;
-    const cwd = request.cwd ?? process.cwd();
+  private syncComponent(
+    toolId: string,
+    execution: ToolExecutionRecord,
+    cwd: string,
+    expanded: boolean,
+  ) {
     if (!execution.component || execution.componentCwd !== cwd) {
       execution.component = new ToolExecutionComponent(
         execution.name,
-        request.toolId,
+        toolId,
         execution.args,
         { showImages: false },
         this.resolveRenderers
@@ -275,12 +296,23 @@ export class AgentToolRenderLedger implements AgentToolRenderer {
         execution.component.updateResult(execution.result, execution.isPartial);
       }
     }
-    const expanded = request.expanded === true;
     if (execution.componentExpanded !== expanded) {
       execution.component.setExpanded(expanded);
       execution.componentExpanded = expanded;
     }
-    return execution.component.render(width);
+  }
+
+  renderTool(request: AgentToolRenderRequest, width: number) {
+    const execution = this.executions.get(request.toolId);
+    if (!execution || execution.name !== request.name) return undefined;
+    const cwd = request.cwd ?? process.cwd();
+    const expanded = request.expanded === true;
+    // Materialize and sync expanded state across sibling tools before rendering
+    // so multi-tool folding and Ctrl+O expansion stay consistent on frame 1.
+    for (const [id, record] of this.executions) {
+      this.syncComponent(id, record, cwd, expanded);
+    }
+    return execution.component!.render(width);
   }
 
   invalidate() {

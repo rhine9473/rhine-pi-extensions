@@ -776,9 +776,10 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
   };
 
   const syncTimer = () => {
+    const canDriveTimer = Boolean(activeCtx?.mode === "tui" && activeCtx?.hasUI);
     const isExpanded = Boolean(activeCtx?.ui?.getToolsExpanded?.());
     let hasActiveRunning = false;
-    if (!isExpanded && enabled !== false) {
+    if (canDriveTimer && !isExpanded && enabled !== false) {
       for (const m of members.values()) {
         if (m.status === "running") {
           hasActiveRunning = true;
@@ -877,7 +878,11 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     activeCtx = ctx;
-    enabled = ctx.mode === "tui" && ctx.hasUI;
+    // Allow non-RPC sessions (including headless child sessions rendered inside
+    // /btw and /subagents takeover pages via AgentToolRenderLedger). Standalone
+    // print mode never calls resolveToolRenderers, and export-html passes through
+    // via slot.isExport.
+    enabled = ctx.mode !== "rpc";
     if (enabled) rebuildGroupsFromBranch(ctx);
     syncTimer();
   });
@@ -1031,8 +1036,13 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
               const ctxNow = slot.latestContext;
               const globalExpanded = Boolean(activeCtx?.ui?.getToolsExpanded?.());
               const expanded = Boolean(ctxNow?.expanded || globalExpanded);
-              const gid = ctxNow ? toolToGroup.get(ctxNow.toolCallId) : undefined;
-              const groupIds = gid ? (groups.get(gid) ?? []).filter((id) => members.has(id)) : [];
+              const ownId = ctxNow?.toolCallId;
+              const gid = ownId ? toolToGroup.get(ownId) : undefined;
+              const groupIds = gid
+                ? (groups.get(gid) ?? []).filter((id) => members.has(id))
+                : ownId && members.has(ownId)
+                  ? [ownId]
+                  : [];
               const leaderId = groupIds[0];
 
               if (enabled === false) {
@@ -1053,7 +1063,7 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
                 return box.render(width);
               }
 
-              if (expanded || !gid || groupIds.length === 0) {
+              if (expanded || groupIds.length === 0) {
                 if (base?.renderShell === "self" && !(slot.baseCallComponent instanceof Box)) {
                   return [
                     ...(slot.baseCallComponent?.render(width) ?? []),
@@ -1061,10 +1071,20 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
                   ];
                 }
                 const now = Date.now();
-                const ownId = ctxNow?.toolCallId;
                 // Clicking a folded multi-tool box only flips ctx.expanded on the leader component;
-                // render expanded cards for all group members together when global Ctrl+O is off.
-                if (!globalExpanded && expanded && ownId && ownId === leaderId && groupIds.length > 1) {
+                // render expanded cards for all group members together when no sibling is expanded
+                // individually (unlike global Ctrl+O or /btw page-level Ctrl+O).
+                const allOthersCollapsed = groupIds.every(
+                  (id) => id === ownId || !slotsById.get(id)?.latestContext?.expanded,
+                );
+                if (
+                  !globalExpanded &&
+                  expanded &&
+                  ownId &&
+                  ownId === leaderId &&
+                  groupIds.length > 1 &&
+                  allOthersCollapsed
+                ) {
                   const combined: string[] = [];
                   for (const id of groupIds) {
                     const mSlot = slotsById.get(id);
@@ -1090,10 +1110,11 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
                 );
               }
 
-              if (ctxNow?.toolCallId !== leaderId) {
+              if (ownId !== leaderId) {
                 return [];
               }
 
+              const now = Date.now();
               const groupMembers = groupIds
                 .map((id) => members.get(id))
                 .filter((m): m is MemberState => Boolean(m));
@@ -1102,8 +1123,8 @@ export default function piUiToolFoldExtension(pi: ExtensionAPI) {
                 width,
                 theme,
                 ctxNow?.outputPad ?? 1,
-                spinnerIdx,
-                Date.now(),
+                timer ? spinnerIdx : Math.floor(now / SPINNER_INTERVAL_MS),
+                now,
                 ctxNow?.keyHint,
               );
             },

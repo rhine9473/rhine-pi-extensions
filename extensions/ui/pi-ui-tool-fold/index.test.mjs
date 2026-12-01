@@ -16,14 +16,14 @@ const hostRequire = createRequire(path.join(hostRoot, "package.json"));
 const tuiPath = hostRequire.resolve("@earendil-works/pi-tui");
 const { Text, visibleWidth } = await import(pathToFileURL(tuiPath).href);
 
-const { initTheme } = await import(
+const { initTheme, theme } = await import(
   pathToFileURL(path.join(hostRoot, "dist/modes/interactive/theme/theme.js")).href
 );
 const { createCodemodeToolDefinition } = await import(
   pathToFileURL(path.join(hostRoot, "dist/extensions/codemode/tool.js")).href
 );
-const { editRenderers } = await import(
-  pathToFileURL(path.join(hostRoot, "dist/core/tools/renderers/edit.js")).href
+const { createShellRenderers, editRenderers } = await import(
+  pathToFileURL(path.join(hostRoot, "dist/core/tools/renderers/index.js")).href
 );
 const { ToolExecutionComponent } = await import(
   pathToFileURL(path.join(hostRoot, "dist/modes/interactive/components/tool-execution.js")).href
@@ -41,6 +41,12 @@ const jiti = createJiti(import.meta.url, {
   },
 });
 const { default: piUiToolFoldExtension } = await jiti.import(path.join(here, "index.ts"));
+const { AgentToolRenderLedger } = await jiti.import(
+  path.join(repoRoot, "shared/agent-tool-renderer.ts"),
+);
+const { AgentTranscriptRenderer } = await jiti.import(
+  path.join(repoRoot, "shared/agent-transcript.ts"),
+);
 
 function createHarness({ expanded = false, mode = "tui", hasUI = true, branch = [] } = {}) {
   let toolsExpanded = expanded;
@@ -550,4 +556,85 @@ test("expanded cards suppress edit Box backgrounds, isolate SGR/OSC8, pass throu
   );
 
   await h.emit("session_shutdown", {});
+});
+
+test("folds and expands tools inside /btw and /subagents headless child sessions without opaque bg or duplication", async () => {
+  const h = createHarness({ mode: "print", hasUI: false });
+  await h.emit("session_start", {});
+
+  const bashDef = createShellRenderers("$");
+  const ledger = new AgentToolRenderLedger((name, definition) => h.wrap(name, definition));
+  const transcriptRenderer = new AgentTranscriptRenderer();
+
+  await h.emit("message_end", {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "btw-1", name: "bash" },
+        { type: "toolCall", id: "btw-2", name: "bash" },
+      ],
+    },
+  });
+
+  ledger.start("btw-1", "bash", { command: 'env | grep -i "^PI_" | sort' }, bashDef);
+  ledger.end(
+    "btw-1",
+    "bash",
+    { content: [{ type: "text", text: "PI_MODEL=deepseek\nPI_PROVIDER=magpie" }], durationMs: 400 },
+    false,
+  );
+  ledger.start("btw-2", "bash", { command: "pwd" }, bashDef);
+  ledger.end(
+    "btw-2",
+    "bash",
+    { content: [{ type: "text", text: "C:/Users/Lenovo" }], durationMs: 100 },
+    false,
+  );
+
+  const doc = {
+    cwd: process.cwd(),
+    toolRenderer: ledger,
+    items: [
+      {
+        kind: "assistant",
+        parts: [
+          { type: "toolCall", toolId: "btw-1", name: "bash" },
+          { type: "toolCall", toolId: "btw-2", name: "bash" },
+        ],
+      },
+      { kind: "toolResult", toolId: "btw-1", name: "bash", isError: false },
+      { kind: "toolResult", toolId: "btw-2", name: "bash", isError: false },
+    ],
+  };
+
+  // Frame 1 collapsed: folds both tools immediately into one translucent rounded box with duration.
+  const foldedRaw = transcriptRenderer.render(doc, 96, theme, { expanded: false });
+  const foldedPlain = assertTranslucentCard(foldedRaw, 96).join("\n");
+  assert.match(foldedPlain, /╭─ ✓ 2 calls ─+ 0\.4s ─╮/);
+  assert.match(foldedPlain, /bash env \| grep -i "\^PI_" \| sort, pwd/);
+
+  // Ctrl+O expanded in /btw page: renders each tool ONCE as a translucent rounded card.
+  const expandedRaw = transcriptRenderer.render(doc, 96, theme, { expanded: true });
+  for (const line of expandedRaw) {
+    assert.doesNotMatch(line, /\x1b\[(?:48;|4[0-7]m)/, `child expanded must not paint opaque bg: ${JSON.stringify(line)}`);
+    assert.ok(visibleWidth(line) <= 96, `width overflow (${visibleWidth(line)} > 96)`);
+  }
+  const expandedPlain = expandedRaw.map(stripAnsi).join("\n");
+  assert.equal((expandedPlain.match(/╭─ ✓ bash/g) ?? []).length, 2, "must render each expanded tool exactly once");
+  assert.match(expandedPlain, /\$ env \| grep -i "\^PI_" \| sort/);
+  assert.match(expandedPlain, /PI_MODEL=deepseek/);
+  assert.match(expandedPlain, /\$ pwd/);
+
+  // Ctrl+O collapse again: returns to the single folded box.
+  const refoldedRaw = transcriptRenderer.render(doc, 96, theme, { expanded: false });
+  assert.match(assertTranslucentCard(refoldedRaw, 96).join("\n"), /╭─ ✓ 2 calls/);
+
+  await h.emit("session_shutdown", {});
+
+  // RPC mode remains disabled and passes through base renderer untouched.
+  const rpcH = createHarness({ mode: "rpc", hasUI: false });
+  await rpcH.emit("session_start", {});
+  const sentinel = { renderCall: () => new Text("RPC_RAW", 0, 0) };
+  assert.equal(rpcH.wrap("bash", sentinel), sentinel);
+  await rpcH.emit("session_shutdown", {});
 });
