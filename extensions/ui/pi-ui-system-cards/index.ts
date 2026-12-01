@@ -248,12 +248,17 @@ export function installSystemCards(getTheme: () => Theme | undefined): void {
             typeof self.message?.tokensBefore === "number"
               ? `${self.message.tokensBefore.toLocaleString()} tokens`
               : "";
-          const hint = `${expandKeyLabel()} ${expanded ? "收起" : "展开"}`;
-          const meta = [tokens, hint].filter(Boolean).join(" · ");
+          const key = expandKeyLabel();
+          const hint = `${key} ${expanded ? "收起" : "展开"}`;
+          const meta = expanded ? [tokens, hint].filter(Boolean).join(" · ") : hint;
           const badge = `${theme.fg("muted", "┄")} ${theme.fg("customMessageLabel", theme.bold("上下文压缩"))}`;
+          const collapsedLine = tokens
+            ? theme.fg("customMessageText", `已压缩 ${tokens} 上下文`) +
+              theme.fg("dim", `（点击或按 ${key} 查看摘要）`)
+            : theme.fg("muted", `较早对话已压缩为摘要（点击或按 ${key} 查看详情）`);
           const bodyLines = expanded
             ? renderMarkdownBody(this, self.message?.summary ?? "", contentWidth, theme)
-            : [theme.fg("muted", "较早对话已压缩为摘要（点击卡片或按快捷键查看详情）")];
+            : [collapsedLine];
           return frameCard({
             width,
             outputPad: pad,

@@ -71,8 +71,9 @@ test("renders compaction, branch, skill, and default custom messages as transluc
     1,
   );
   const compactCollapsed = assertTranslucentCard(compaction.render(84), 84);
-  assert.match(compactCollapsed, /上下文压缩/);
-  assert.match(compactCollapsed, /64,200 tokens/);
+  const compactLines = compactCollapsed.split("\n");
+  assert.match(compactLines[0], /上下文压缩/);
+  assert.match(compactLines[1], /已压缩 64,200 tokens 上下文/);
   assert.match(compactCollapsed, /展开/);
 
   // Clicking anywhere on card toggles expanded
