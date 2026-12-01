@@ -50,6 +50,7 @@ const persona = {
   'extensions/ui/pi-ui-smart-models/index.ts': '通过 /models、/m 或 Alt+M 按真实上游分组搜索和切换模型，自动记忆每个模型的思考等级。',
   'extensions/ui/pi-ui-sessions/index.ts': '通过 /sessions 打开双栏历史会话浏览器，支持实时对话与代码变更预览、删会话、切工作区和子代理。',
   'extensions/ui/pi-ui-turn-time/index.ts': '在每轮回答结束后显示极简全宽细分割线与总耗时（如 ── ✓ 耗时 1m24s ──）。',
+  'extensions/ui/pi-ui-turn-index/index.ts': '在全屏上翻历史对话时于右侧显示 1 列极简轮次刻度轨，悬停展开鱼眼波浪与透明预览卡片，支持点击跳转、拖动预览和一键回原处。',
   'extensions/ui/pi-ui-input-fold/index.ts': '自动折叠终端里过长的粘贴日志和代码，防止刷屏；模型仍会收到完整原文。',
   'extensions/ui/pi-ui-image-paste/index.ts': '优化图片粘贴与附件提示，把临时图片路径显示为简洁占位，并方便查看和管理附件。',
   'extensions/tools/pi-tool-subagents/index.ts': '通过 /subagents、/btw 和后台子代理工具并发分派独立任务，支持进度追踪与结果自动回传。',

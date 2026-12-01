@@ -18,6 +18,7 @@
       "./extensions/ui/pi-ui-smart-models",
       "./extensions/ui/pi-ui-sessions",
       "./extensions/ui/pi-ui-turn-time",
+      "./extensions/ui/pi-ui-turn-index",
       "./extensions/ui/pi-ui-input-fold",
       "./extensions/ui/pi-ui-image-paste",
       "./extensions/tools/pi-tool-subagents",
