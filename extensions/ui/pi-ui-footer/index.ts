@@ -2,11 +2,11 @@
  * Hairline single-line translucent status footer using Pi's official `ctx.ui.setFooter()`.
  *
  * Layout (1 line normally; 2nd line only when extensions publish status badges):
- *   dir · branch                                    Gemini 4 Neon · high   ━━━─────  36% · 378k/1M · $68.36
+ *   dir · branch                        Gemini 4 Neon · high   缓存 99.2%   ━━━───────  33.4% · 350k/1.05M · $43.91
  *
  * Uses ultra-thin box-drawing glyphs (`━`/`─`), zero solid background fills, clean
- * Magpie/Antigravity model labels, anomaly-only cache warning, and progressive shedding
- * on narrow terminals so percentage and cost stay visible longest.
+ * Magpie/Antigravity model labels, live cache hit rate (highlighted on low hit), accurate
+ * 1-decimal percentage + token window formatting, and progressive shedding on narrow screens.
  */
 
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
@@ -40,9 +40,7 @@ export function formatTokens(count: number): string {
   }
   if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
   const m = count / 1_000_000;
-  // Treat 1,000,000 and 1,048,576 (1 MiB window) cleanly as "1M".
-  if (m < 1.06) return "1M";
-  if (m < 10) return `${m.toFixed(1).replace(/\.0$/, "")}M`;
+  if (m < 10) return `${Number(m.toFixed(2))}M`;
   return `${Math.round(m)}M`;
 }
 
@@ -94,7 +92,7 @@ function sanitizeStatus(text: string): string {
 export function renderContextBar(
   percent: number | null | undefined,
   theme: Theme,
-  barWidth = 8,
+  barWidth = 10,
 ): { bar: string; percentText: string; colorToken: "accent" | "warning" | "error" | "dim" } {
   if (percent === null || percent === undefined || !Number.isFinite(percent)) {
     return {
@@ -111,7 +109,7 @@ export function renderContextBar(
   const bar =
     (filled > 0 ? theme.fg(colorToken, "━".repeat(filled)) : "") +
     (empty > 0 ? theme.fg("borderMuted", "─".repeat(empty)) : "");
-  const pctNum = clamped >= 10 || clamped === 0 ? `${Math.round(clamped)}%` : `${clamped.toFixed(1)}%`;
+  const pctNum = clamped >= 100 ? "100%" : `${clamped.toFixed(1)}%`;
   const percentText = theme.fg(colorToken === "accent" ? "muted" : colorToken, pctNum);
   return { bar, percentText, colorToken };
 }
@@ -218,12 +216,15 @@ export function renderFooterLines(params: {
     modelPart += `${dot}${lvlStyled}`;
   }
 
-  const showLowCache =
+  const isLowCache =
     usageTotals.latestCacheHitRate !== undefined &&
     (usageTotals.latestPromptTokens ?? 0) >= LOW_CACHE_MIN_PROMPT_TOKENS &&
     usageTotals.latestCacheHitRate < LOW_CACHE_HIT_THRESHOLD;
-  const lowCachePart = showLowCache
-    ? theme.fg("warning", `缓存 ${Math.round(usageTotals.latestCacheHitRate!)}%`)
+  const hasCacheRate =
+    usageTotals.latestCacheHitRate !== undefined &&
+    (usageTotals.cacheRead > 0 || usageTotals.cacheWrite > 0 || isLowCache);
+  const cachePart = hasCacheRate
+    ? theme.fg(isLowCache ? "warning" : "dim", `缓存 ${usageTotals.latestCacheHitRate!.toFixed(1)}%`)
     : undefined;
 
   const ctxWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
@@ -246,7 +247,7 @@ export function renderFooterLines(params: {
     barWidth: number;
     includeTokens: boolean;
     includeCost: boolean;
-    includeLowCache: boolean;
+    cacheMode: "all" | "lowOnly" | "none";
   }) => {
     const { bar, percentText } = renderContextBar(contextUsage?.percent, theme, Math.max(1, opts.barWidth));
     const metricBits = [
@@ -257,20 +258,30 @@ export function renderFooterLines(params: {
       .filter(Boolean)
       .join(dot);
     const barAndMetric = opts.barWidth > 0 ? `${bar}  ${metricBits}` : metricBits;
-    const segments = [modelPart, opts.includeLowCache ? lowCachePart : undefined, barAndMetric].filter(Boolean);
+    const shownCache =
+      opts.cacheMode === "all" ? cachePart : opts.cacheMode === "lowOnly" && isLowCache ? cachePart : undefined;
+    const segments = [modelPart, shownCache, barAndMetric].filter(Boolean);
     const gap = opts.barWidth >= 8 ? "   " : "  ";
     return segments.join(gap);
   };
 
   // Progressive shedding order:
-  // 378k/1M -> sessionName -> branch -> shorter bar -> drop bar -> cost -> clip left/model
-  const tiers = [
-    { includeTokens: true, includeSession: true, includeBranch: true, barWidth: 8, includeCost: true, includeLowCache: true },
-    { includeTokens: false, includeSession: true, includeBranch: true, barWidth: 8, includeCost: true, includeLowCache: true },
-    { includeTokens: false, includeSession: false, includeBranch: true, barWidth: 6, includeCost: true, includeLowCache: true },
-    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 6, includeCost: true, includeLowCache: true },
-    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 0, includeCost: true, includeLowCache: true },
-    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 0, includeCost: false, includeLowCache: false },
+  // 350k/1.05M -> sessionName -> normal cache rate -> branch -> shorter bar -> drop bar -> cost -> clip left/model
+  const tiers: Array<{
+    includeTokens: boolean;
+    includeSession: boolean;
+    includeBranch: boolean;
+    barWidth: number;
+    includeCost: boolean;
+    cacheMode: "all" | "lowOnly" | "none";
+  }> = [
+    { includeTokens: true, includeSession: true, includeBranch: true, barWidth: 10, includeCost: true, cacheMode: "all" },
+    { includeTokens: false, includeSession: true, includeBranch: true, barWidth: 10, includeCost: true, cacheMode: "all" },
+    { includeTokens: false, includeSession: false, includeBranch: true, barWidth: 6, includeCost: true, cacheMode: "all" },
+    { includeTokens: false, includeSession: false, includeBranch: true, barWidth: 6, includeCost: true, cacheMode: "lowOnly" },
+    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 6, includeCost: true, cacheMode: "lowOnly" },
+    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 0, includeCost: true, cacheMode: "lowOnly" },
+    { includeTokens: false, includeSession: false, includeBranch: false, barWidth: 0, includeCost: false, cacheMode: "none" },
   ];
 
   const minGap = 2;
@@ -290,7 +301,7 @@ export function renderFooterLines(params: {
       barWidth: 0,
       includeTokens: false,
       includeCost: true,
-      includeLowCache: false,
+      cacheMode: "none",
     });
     const rw = visibleWidth(fallbackRight);
     if (rw + minGap + 4 <= innerWidth) {

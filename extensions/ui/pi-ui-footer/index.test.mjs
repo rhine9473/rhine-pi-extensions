@@ -52,9 +52,10 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
   assert.equal(formatCost(0.042), "$0.042");
   assert.equal(formatCost(68.361), "$68.36");
   assert.equal(formatTokens(1_000_000), "1M");
-  assert.equal(formatTokens(1_048_576), "1M");
+  assert.equal(formatTokens(1_048_576), "1.05M");
 
-  assert.equal(renderContextBar(36, theme).colorToken, "accent");
+  assert.equal(renderContextBar(33.38, theme).colorToken, "accent");
+  assert.equal(stripVTControlCharacters(renderContextBar(33.38, theme).percentText), "33.4%");
   assert.equal(renderContextBar(76, theme).colorToken, "warning");
   assert.equal(renderContextBar(94, theme).colorToken, "error");
   assert.equal(renderContextBar(null, theme).colorToken, "dim");
@@ -69,14 +70,14 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
     },
   ]);
 
-  // 140 cols: single sleek line with hairline bar, ratio, and cost grouped together
+  // 140 cols: single sleek line with normal cache hit rate, 10-cell hairline bar, 1-decimal %, accurate 1.05M window, and cost
   const wide = renderFooterLines({
     width: 140,
     cwd: "C:/Users/Lenovo/rhine-pi-extensions",
     branch: "main",
-    model: { id: "google-vertex/gemini-4-neon", name: "Gemini 4 Neon · Antigravity (local agy CLI)", provider: "magpie", reasoning: true, contextWindow: 1_000_000 },
+    model: { id: "google-vertex/gemini-4-neon", name: "Gemini 4 Neon · Antigravity (local agy CLI)", provider: "magpie", reasoning: true, contextWindow: 1_048_576 },
     thinkingLevel: "high",
-    contextUsage: { tokens: 378_000, contextWindow: 1_000_000, percent: 36 },
+    contextUsage: { tokens: 350_000, contextWindow: 1_048_576, percent: (350_000 / 1_048_576) * 100 },
     usageTotals: totals,
     extensionStatuses: new Map(),
     theme,
@@ -87,17 +88,18 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
   const widePlain = stripVTControlCharacters(wide[0]);
   assert.match(widePlain, /rhine-pi-extensions · main/);
   assert.match(widePlain, /Gemini 4 Neon · high/);
-  assert.match(widePlain, /━━━─────  36% · 378k\/1M · \$68\.36/);
-  assert.doesNotMatch(widePlain, /Antigravity|local agy CLI|缓存/);
+  assert.match(widePlain, /缓存 90\.0%/);
+  assert.match(widePlain, /━━━───────  33\.4% · 350k\/1\.05M · \$68\.36/);
+  assert.doesNotMatch(widePlain, /Antigravity|local agy CLI/);
 
-  // 60 cols: sheds bar & token ratio while keeping percentage and cost visible
+  // 60 cols: sheds bar & token ratio while keeping 1-decimal percentage and cost visible
   const narrow = renderFooterLines({
     width: 60,
     cwd: "C:/Users/Lenovo/rhine-pi-extensions",
     branch: "main",
-    model: { id: "google-vertex/gemini-4-neon", name: "Gemini 4 Neon · Antigravity (local agy CLI)", provider: "magpie", reasoning: true, contextWindow: 1_000_000 },
+    model: { id: "google-vertex/gemini-4-neon", name: "Gemini 4 Neon · Antigravity (local agy CLI)", provider: "magpie", reasoning: true, contextWindow: 1_048_576 },
     thinkingLevel: "high",
-    contextUsage: { tokens: 378_000, contextWindow: 1_000_000, percent: 36 },
+    contextUsage: { tokens: 350_000, contextWindow: 1_048_576, percent: (350_000 / 1_048_576) * 100 },
     usageTotals: totals,
     extensionStatuses: new Map(),
     theme,
@@ -105,7 +107,7 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
   assert.equal(narrow.length, 1);
   assert.ok(visibleWidth(narrow[0]) <= 60);
   const narrowPlain = stripVTControlCharacters(narrow[0]);
-  assert.match(narrowPlain, /36% · \$68\.36/);
+  assert.match(narrowPlain, /33\.4% · \$68\.36/);
 
   // Low cache hit (< 25% on >= 10k prompt) surfaces warning + extension status adds 2nd line
   const lowCacheTotals = collectSessionUsageTotals([
@@ -129,8 +131,8 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
     theme,
   });
   assert.equal(anomalous.length, 2);
-  assert.match(stripVTControlCharacters(anomalous[0]), /缓存 10%/);
-  assert.match(stripVTControlCharacters(anomalous[0]), /91% · 910k\/1M · \$1\.25/);
+  assert.match(stripVTControlCharacters(anomalous[0]), /缓存 10\.0%/);
+  assert.match(stripVTControlCharacters(anomalous[0]), /91\.0% · 910k\/1M · \$1\.25/);
   assert.match(stripVTControlCharacters(anomalous[1]), /2 个子代理运行中/);
 });
 
@@ -187,7 +189,7 @@ test("installs via official ctx.ui.setFooter in TUI mode and restores on session
   assert.equal(rendered.length, 1);
   assert.match(rendered[0], /main/);
   assert.match(rendered[0], /Gemini 4 Neon · medium/);
-  assert.match(rendered[0], /━───────  12%/);
+  assert.match(rendered[0], /━─────────  12\.0%/);
 
   onBranchCb();
   assert.equal(renderRequested, 1);
