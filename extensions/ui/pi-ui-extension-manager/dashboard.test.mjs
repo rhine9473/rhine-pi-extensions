@@ -311,6 +311,44 @@ test('long author groups keep a heading and the selected extension visible durin
   }
 });
 
+test('mouse wheel and click navigate list, switch tabs, and scroll detail pane', () => {
+  const data = model();
+  data.rows[1].details = Array.from({ length: 30 }, (_, i) => `详情行${i}`);
+  const f = setup({ model: data, rows: 20 });
+  const topLines = f.plain(120);
+  assert.equal(f.state.view, 'extensions');
+  assert.equal(f.state.selectedId, 'r:0');
+
+  // Wheel down over left list pane moves selection to r:1
+  const wheelList = f.component.handleMouse({
+    type: 'wheel', button: 'none', x: 10, y: 6, screenX: 10, screenY: 6, width: 120, height: 20, wheelDelta: 1,
+    shift: false, alt: false, ctrl: false,
+  });
+  assert.equal(wheelList?.handled, true);
+  assert.equal(f.state.selectedId, 'r:1');
+
+  // Render r:1 details, then wheel down over right detail pane scrolls details without changing selection
+  const beforeDetailScroll = f.plain(120);
+  assert.doesNotMatch(beforeDetailScroll, /详情行29/);
+  for (let i = 0; i < 16; i++) {
+    f.component.handleMouse({
+      type: 'wheel', button: 'none', x: 90, y: 8, screenX: 90, screenY: 8, width: 120, height: 20, wheelDelta: 1,
+      shift: false, alt: false, ctrl: false,
+    });
+  }
+  assert.equal(f.state.selectedId, 'r:1');
+  assert.match(f.plain(120), /详情行29/);
+
+  // Clicking on the '包' tab on row 2 switches view to packages
+  const tabClick = f.component.handleMouse({
+    type: 'click', button: 'left', x: 12, y: 2, screenX: 12, screenY: 2, width: 120, height: 20,
+    shift: false, alt: false, ctrl: false,
+  });
+  assert.equal(tabClick?.handled, true);
+  assert.equal(f.state.view, 'packages');
+  assert.ok(topLines.length > 0);
+});
+
 if (process.env.PI_DASHBOARD_PREVIEW) {
   const f = setup();
   for (const width of [80, 120]) console.log(`\n${width} columns / 24 terminal rows\n${f.plain(width)}`);

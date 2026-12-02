@@ -112,7 +112,7 @@ export async function openSubagentPicker(
 
   while (true) {
     if (view.size() === 0) {
-      ctx.ui.notify("No subagents", "info");
+      ctx.ui.notify("当前没有运行中的子代理", "info");
       return;
     }
 

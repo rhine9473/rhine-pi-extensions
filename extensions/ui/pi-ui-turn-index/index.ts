@@ -11,6 +11,8 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
+  Key,
+  matchesKey,
   type OverlayHandle,
   type OverlayOptions,
   type TUI,
@@ -540,6 +542,33 @@ export function findNearestSlot(layout: RailLayout, row: number): RailSlot | und
   return best;
 }
 
+export function resolveDragSlot(
+  items: readonly IndexItem[],
+  layout: RailLayout,
+  screenY: number,
+  viewportHeight: number,
+): RailSlot | undefined {
+  if (items.length === 0) return undefined;
+  // In non-bucketed mode (every item already has its own tick), snap to nearest tick.
+  if (items.length <= layout.slots.length) {
+    return findNearestSlot(layout, screenY);
+  }
+  // In bucketed mode, map Y proportionally across all items so scrubbing reaches every turn.
+  const topPad = viewportHeight >= 10 ? 1 : 0;
+  const bottomPad = viewportHeight >= 10 ? 1 : 0;
+  const usable = Math.max(1, viewportHeight - topPad - bottomPad);
+  const minRow = topPad;
+  const maxRow = topPad + usable - 1;
+  const clampedRow = Math.max(minRow, Math.min(maxRow, screenY));
+  const ratio = usable > 1 ? (clampedRow - minRow) / (usable - 1) : 0;
+  const itemIndex = Math.max(0, Math.min(items.length - 1, Math.round(ratio * (items.length - 1))));
+  return {
+    row: clampedRow,
+    itemIndex,
+    item: items[itemIndex]!,
+  };
+}
+
 export function getBottomAnchorRow(viewportHeight: number): number {
   return viewportHeight >= 10 ? viewportHeight - 1 : -1;
 }
@@ -819,10 +848,12 @@ function isMouseSequence(data: string): boolean {
 
 export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
   let teardownCurrent: (() => void) | undefined;
+  let stepActiveTurn: ((delta: -1 | 1) => void) | undefined;
 
   const mount = (ctx: ExtensionContext) => {
     teardownCurrent?.();
     teardownCurrent = undefined;
+    stepActiveTurn = undefined;
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
 
     let disposed = false;
@@ -1022,7 +1053,15 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           return index.turnCount >= MIN_TURNS_TO_SHOW;
         }
 
-        const latestSlot = lastLayout.slots.find((s) => s.itemIndex === hoveredSlot?.itemIndex);
+        const latestSlot =
+          lastLayout.slots.find((s) => s.itemIndex === hoveredSlot?.itemIndex) ??
+          (hoveredSlot && hoveredSlot.itemIndex >= 0 && hoveredSlot.itemIndex < index.items.length
+            ? {
+                row: Math.max(0, Math.min(scrollView.viewportHeight - 1, hoveredSlot.row)),
+                itemIndex: hoveredSlot.itemIndex,
+                item: index.items[hoveredSlot.itemIndex]!,
+              }
+            : undefined);
         if (!latestSlot) {
           hoveredSlot = undefined;
           return false;
@@ -1173,6 +1212,66 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       hoverOpenTimer.unref?.();
     };
 
+    const stepByDelta = (
+      scrollView: ScrollViewLike,
+      delta: -1 | 1,
+      fallbackRow?: number,
+    ): boolean => {
+      const { index } = refreshLayout(scrollView);
+      if (index.items.length === 0) return false;
+      const now = Date.now();
+      const inBurst =
+        !scrollView.isFollowingEnd &&
+        wheelTargetIdx !== undefined &&
+        now - lastWheelAt <= WHEEL_BURST_MS &&
+        (lastWheelScrollTop === undefined || scrollView.scrollTop === lastWheelScrollTop);
+
+      let rawNext: number;
+      if (scrollView.isFollowingEnd) {
+        if (delta > 0) return false;
+        const lastIdx = index.items.length - 1;
+        const lastStart = Math.max(0, index.items[lastIdx]!.startRow - 1);
+        rawNext = lastStart < scrollView.scrollTop - 1 ? lastIdx : Math.max(0, lastIdx - 1);
+      } else {
+        const baseIdx = inBurst
+          ? Math.min(wheelTargetIdx!, index.items.length - 1)
+          : findActiveItemIndex(index.items, scrollView.scrollTop, scrollView.viewportHeight);
+        rawNext = baseIdx + delta;
+      }
+
+      if (rawNext >= index.items.length) {
+        dismissPreview();
+        scrollView.scrollToEnd();
+        requestRedraw();
+        return true;
+      }
+
+      const nextIdx = Math.max(0, rawNext);
+      const nextSlot =
+        lastLayout.slots.find((s) => s.itemIndex === nextIdx) ?? {
+          row: fallbackRow ?? Math.floor(scrollView.viewportHeight / 2),
+          itemIndex: nextIdx,
+          item: index.items[nextIdx]!,
+        };
+      jumpToSlot(scrollView, nextSlot, !inBurst);
+      wheelTargetIdx = nextIdx;
+      lastWheelAt = now;
+      lastWheelScrollTop = scrollView.scrollTop;
+      const settledSlot = lastLayout.slots.find((s) => s.itemIndex === nextIdx) ?? nextSlot;
+      showPreviewForSlot(settledSlot, true);
+      return true;
+    };
+
+    stepActiveTurn = (delta: -1 | 1) => {
+      if (disposed || !tuiRef || tuiRef.isOverlayFocused()) return;
+      const scrollView = tuiRef.getPrimaryScrollView();
+      if (!scrollView) return;
+      if (scrollView.viewportHeight < MIN_VIEWPORT_HEIGHT) return;
+      const contentH = scrollView.contentHeight ?? getFreshIndex(scrollView).totalHeight;
+      if (contentH <= scrollView.viewportHeight) return;
+      stepByDelta(scrollView, delta);
+    };
+
     const handlePointerEvent = (event: TuiMouseEvent, fromPreview: boolean): TuiMouseEventResult | undefined => {
       if (disposed || !tuiRef) return undefined;
       const scrollView = tuiRef.getPrimaryScrollView();
@@ -1208,36 +1307,8 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
 
       if (event.type === "wheel") {
         if (!targetSlot) return undefined;
-        const now = Date.now();
-        const inBurst =
-          wheelTargetIdx !== undefined &&
-          now - lastWheelAt <= WHEEL_BURST_MS &&
-          (lastWheelScrollTop === undefined || scrollView.scrollTop === lastWheelScrollTop);
-        const baseIdx = inBurst
-          ? Math.min(wheelTargetIdx!, index.items.length - 1)
-          : findActiveItemIndex(index.items, scrollView.scrollTop, scrollView.viewportHeight);
         const delta = (event.wheelDelta ?? 0) < 0 ? -1 : 1;
-        const rawNext = baseIdx + delta;
-
-        if (rawNext >= index.items.length) {
-          dismissPreview();
-          scrollView.scrollToEnd();
-          requestRedraw();
-          return { handled: true, focus: false, render: true };
-        }
-
-        const nextIdx = Math.max(0, rawNext);
-        const nextSlot =
-          lastLayout.slots.find((s) => s.itemIndex === nextIdx) ?? {
-            row: targetSlot.row,
-            itemIndex: nextIdx,
-            item: index.items[nextIdx]!,
-          };
-        jumpToSlot(scrollView, nextSlot, !inBurst);
-        wheelTargetIdx = nextIdx;
-        lastWheelAt = now;
-        lastWheelScrollTop = scrollView.scrollTop;
-        showPreviewForSlot(nextSlot, true);
+        stepByDelta(scrollView, delta, targetSlot.row);
         return { handled: true, focus: false, render: true };
       }
 
@@ -1272,7 +1343,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           return { handled: true, capture: true, focus: false, render: false };
         }
         pressedBottom = false;
-        const dragSlot = findNearestSlot(lastLayout, event.screenY);
+        const dragSlot = resolveDragSlot(index.items, lastLayout, event.screenY, scrollView.viewportHeight);
         if (dragSlot) {
           jumpToSlot(scrollView, dragSlot, false);
           pressJumped = true;
@@ -1405,7 +1476,12 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           }
           if (typeof tui.addInputListener === "function") {
             unsubInput = tui.addInputListener((data) => {
-              if ((hoveredSlot || hoveredBottom) && !isMouseSequence(data)) {
+              if (
+                (hoveredSlot || hoveredBottom) &&
+                !isMouseSequence(data) &&
+                !matchesKey(data, Key.alt("up")) &&
+                !matchesKey(data, Key.alt("down"))
+              ) {
                 dismissPreview();
               }
               return undefined;
@@ -1450,6 +1526,21 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       });
   };
 
+  if (typeof pi.registerShortcut === "function") {
+    pi.registerShortcut(Key.alt("up"), {
+      description: "跳转到上一轮对话",
+      handler: () => {
+        stepActiveTurn?.(-1);
+      },
+    });
+    pi.registerShortcut(Key.alt("down"), {
+      description: "跳转到下一轮对话",
+      handler: () => {
+        stepActiveTurn?.(1);
+      },
+    });
+  }
+
   pi.on("session_start", (_event, ctx) => {
     mount(ctx);
   });
@@ -1457,5 +1548,6 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     teardownCurrent?.();
     teardownCurrent = undefined;
+    stepActiveTurn = undefined;
   });
 }

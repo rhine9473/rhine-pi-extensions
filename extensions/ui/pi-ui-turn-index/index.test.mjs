@@ -57,6 +57,7 @@ const {
   renderBottomPreviewWithFisheye,
   renderPreviewWithFisheye,
   renderRailLines,
+  resolveDragSlot,
 } = await jiti.import(path.join(here, "index.ts"));
 
 function makeAssistantMsg({ text, tools = [], stopReason = "stop", timestamp = 0 }) {
@@ -234,6 +235,11 @@ test("layouts sparse, dense, and bucketed rails and renders translucent CJK prev
   assert.equal(bucketed.slots.length, 10);
   assert.ok(bucketed.slots.some((s) => s.itemIndex === 23), "active turn preserved in bucketed rail");
   assert.ok(bucketed.slots.some((s) => s.itemIndex === 41), "undo turn preserved in bucketed rail");
+  // Bucketed drag maps Y proportionally across all 50 turns, reaching non-bucket representatives too
+  assert.equal(resolveDragSlot(manyItems, bucketed, 1, 12)?.itemIndex, 0);
+  assert.equal(resolveDragSlot(manyItems, bucketed, 10, 12)?.itemIndex, 49);
+  const midDrag = resolveDragSlot(manyItems, bucketed, 5, 12);
+  assert.ok(midDrag && midDrag.itemIndex > 15 && midDrag.itemIndex < 30);
 
   // Render rail lines (every line must be width 1 and zero opaque bg)
   const railLines = renderRailLines(sparse, 20, 1, 3, 0, theme);
@@ -366,9 +372,13 @@ test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag
   const fakeTui = createInteractiveTuiReference(() => rawTui);
 
   const listeners = new Map();
+  const shortcuts = new Map();
   piUiTurnIndexExtension({
     on(event, fn) {
       listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+    },
+    registerShortcut(key, opts) {
+      shortcuts.set(key, opts.handler);
     },
   });
 
@@ -636,6 +646,20 @@ test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag
     });
   }
   assert.equal(scrollView.isFollowingEnd, true, "clicking bottom ▾ jumps straight to latest output");
+
+  // Alt+Up from bottom (follow mode) jumps up to previous turn and shows preview without being dismissed by Alt+Up input
+  assert.ok(shortcuts.has("alt+up") && shortcuts.has("alt+down"));
+  shortcuts.get("alt+up")();
+  assert.equal(scrollView.isFollowingEnd, false, "Alt+Up exits follow mode to previous turn");
+  assert.equal(overlays[1]?.hidden, false, "Alt+Up shows turn preview card");
+  // Simulating Alt+Up raw key sequence through inputListener must NOT dismiss preview
+  for (const l of inputListeners) l("\x1b[1;3A");
+  assert.equal(overlays[1]?.hidden, false, "Alt+Up key sequence does not dismiss preview");
+  // Stepping down with Alt+Down returns to follow mode
+  for (let i = 0; i < 4 && !scrollView.isFollowingEnd; i++) {
+    shortcuts.get("alt+down")();
+  }
+  assert.equal(scrollView.isFollowingEnd, true, "Alt+Down steps back to bottom follow mode");
 
   // Shutdown cleans up all overlays, listeners, and restores dispatchMouseToOverlay on real Proxy target
   for (const fn of listeners.get("session_shutdown") ?? []) await fn({}, fakeCtx);

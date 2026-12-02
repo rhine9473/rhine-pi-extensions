@@ -95,4 +95,92 @@ test("smart-models groups by upstream, cleans names, and remembers thinking leve
   await applyModel(fakePi, fakeCtx, neon);
   assert.equal(currentModel.id, "gemini-4-neon");
   assert.equal(currentThinking, "medium");
+
+  // Picker supports mouse wheel, left-click drilldown/select, and right-click back
+  const { default: smartModelsExt } = await import(pathToFileURL(path.join(here, "index.ts")).href);
+  const { initTheme, theme } = await import(
+    pathToFileURL(
+      path.join(
+        process.env.PI_TEST_HOST ||
+          (process.env.APPDATA
+            ? path.join(process.env.APPDATA, "npm/node_modules/@earendil-works/pi-coding-agent")
+            : path.join(repoRoot, "node_modules/@earendil-works/pi-coding-agent")),
+        "dist/modes/interactive/theme/theme.js",
+      ),
+    ).href
+  );
+  initTheme();
+  const cmds = new Map();
+  let pickedModel;
+  smartModelsExt({
+    on() {},
+    registerShortcut() {},
+    registerCommand(name, def) {
+      cmds.set(name, def.handler);
+    },
+    getThinkingLevel: () => currentThinking,
+    setThinkingLevel: (lvl) => {
+      currentThinking = lvl;
+    },
+    setModel: async (m) => {
+      pickedModel = m;
+      return true;
+    },
+  });
+  let pickerComp;
+  const runPicker = cmds.get("models")("", {
+    hasUI: true,
+    model: neon,
+    modelRegistry: {
+      getAvailable: () => [hydro, neon],
+      getAll: () => [hydro, neon],
+      getError: () => undefined,
+      refresh: async () => {},
+    },
+    ui: {
+      notify() {},
+      custom(factory) {
+        return new Promise((resolve) => {
+          pickerComp = factory(
+            { terminal: { rows: 24, columns: 100 }, requestRender() {} },
+            theme,
+            { matches: () => false },
+            (v) => resolve(v),
+          );
+        });
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  pickerComp.render(100);
+  const wheelRes = pickerComp.handleMouse({
+    type: "wheel",
+    button: "none",
+    x: 40,
+    y: 4,
+    screenX: 40,
+    screenY: 4,
+    width: 100,
+    height: 12,
+    wheelDelta: 1,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.equal(wheelRes?.handled, true);
+  // Click source row -> enters source -> right-click goes back -> click source -> click model
+  const clickRow3 = () => {
+    pickerComp.handleMouse({ type: "press", button: "left", x: 40, y: 3, screenX: 40, screenY: 3, width: 100, height: 12, shift: false, alt: false, ctrl: false });
+    pickerComp.handleMouse({ type: "click", button: "left", x: 40, y: 3, screenX: 40, screenY: 3, width: 100, height: 12, shift: false, alt: false, ctrl: false });
+  };
+  clickRow3();
+  pickerComp.render(100);
+  const backRes = pickerComp.handleMouse({ type: "click", button: "right", x: 40, y: 3, screenX: 40, screenY: 3, width: 100, height: 12, shift: false, alt: false, ctrl: false });
+  assert.equal(backRes?.handled, true);
+  pickerComp.render(100);
+  clickRow3();
+  pickerComp.render(100);
+  clickRow3();
+  await runPicker;
+  assert.ok(pickedModel && pickedModel.provider === "antigravity");
 });

@@ -2,7 +2,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Input, Key, matchesKey, SelectList, truncateToWidth, visibleWidth, type SelectItem } from "@earendil-works/pi-tui";
+import { Input, Key, matchesKey, SelectList, truncateToWidth, visibleWidth, type SelectItem, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -304,6 +304,10 @@ async function openSmartModelPicker(pi: ExtensionAPI, ctx: ExtensionContext, mod
     let list: SelectList;
     let visibleItems: SelectItem[] = [];
     let focused = false;
+    let lastBoxLeft = 0;
+    let lastBoxWidth = 0;
+    let lastListStartRow = 3;
+    let lastListRowCount = 0;
     const search = new Input({ prompt: " 搜索: ", placeholder: "来源 / 模型名称 / ID" });
     const maxVisible = Math.max(4, Math.min(12, (tui.terminal?.rows || 24) - 12));
     const layout = {
@@ -415,10 +419,17 @@ async function openSmartModelPicker(pi: ExtensionAPI, ctx: ExtensionContext, mod
           ? "↑↓ 选择  Enter 确认  Esc 返回"
           : `↑↓ 选择  Enter ${view === "sources" ? "展开" : "切换"}  Esc 清空/返回${view !== "sources" ? "  ← 返回" : ""}`;
 
+        const searchLines = search.render(innerWidth);
+        const listLines = list.render(innerWidth);
+        lastBoxLeft = leftPad.length;
+        lastBoxWidth = boxWidth;
+        lastListStartRow = 1 + searchLines.length + 1;
+        lastListRowCount = listLines.length;
+
         const innerLines = [
-          ...search.render(innerWidth),
+          ...searchLines,
           theme.fg("borderMuted", "─".repeat(innerWidth)),
-          ...list.render(innerWidth),
+          ...listLines,
           theme.fg("borderMuted", "─".repeat(innerWidth)),
           theme.fg("muted", ` ${detail}`),
           theme.fg("dim", ` ${id}`),
@@ -456,6 +467,36 @@ async function openSmartModelPicker(pi: ExtensionAPI, ctx: ExtensionContext, mod
           if (previous !== search.getValue()) rebuild();
         }
         tui.requestRender();
+      },
+      handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+        const insideBox = event.x >= lastBoxLeft && event.x < lastBoxLeft + lastBoxWidth;
+        if (!insideBox) return undefined;
+        if (event.type === "wheel" && event.wheelDelta) {
+          const res = list.handleMouse(event);
+          if (res?.render) tui.requestRender();
+          return { handled: true, render: Boolean(res?.render) };
+        }
+        if (event.type === "click" && event.button === "right" && view !== "sources") {
+          back();
+          return { handled: true, render: true };
+        }
+        if (
+          event.button === "left" &&
+          (event.type === "press" || event.type === "click") &&
+          event.y >= lastListStartRow &&
+          event.y < lastListStartRow + lastListRowCount
+        ) {
+          const res = list.handleMouse({
+            ...event,
+            x: Math.max(0, event.x - lastBoxLeft - 1),
+            y: event.y - lastListStartRow,
+          });
+          if (res) {
+            tui.requestRender();
+            return { handled: true, render: true };
+          }
+        }
+        return undefined;
       },
     };
   });

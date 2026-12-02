@@ -21,6 +21,7 @@ const { initTheme, theme, getMarkdownTheme } = await import(
   pathToFileURL(path.join(hostRoot, "dist/modes/interactive/theme/theme.js")).href
 );
 const {
+  BashExecutionComponent,
   BranchSummaryMessageComponent,
   CompactionSummaryMessageComponent,
   CustomMessageComponent,
@@ -136,6 +137,46 @@ test("renders compaction, branch, skill, and default custom messages as transluc
   const passthrough = customRendered.render(84).map(stripVTControlCharacters).join("\n");
   assert.match(passthrough, /CUSTOM_RENDERER_PASSTHROUGH/);
   assert.doesNotMatch(passthrough, /╭─/);
+
+  // 5. BashExecutionComponent (`!` and `!!`): translucent rounded card, Chinese status, click-to-expand
+  const fakeUi = { requestRender() {} };
+  const bashComp = new BashExecutionComponent("git status", fakeUi, false, 1);
+  const runningCard = assertTranslucentCard(bashComp.render(84), 84, true);
+  assert.match(runningCard, /… \$ git status/);
+  assert.match(runningCard, /运行中 · Esc 取消/);
+
+  const longOut = Array.from({ length: 26 }, (_, i) => `line-${i + 1}`).join("\n");
+  bashComp.appendOutput(longOut);
+  bashComp.setComplete(0, false);
+  const collapsedBash = assertTranslucentCard(bashComp.render(84), 84, true);
+  assert.match(collapsedBash, /✓ \$ git status/);
+  assert.match(collapsedBash, /已折叠前 6 行/);
+  assert.doesNotMatch(collapsedBash, /line-1\b/);
+
+  const bashClick = bashComp.handleMouse({
+    type: "click",
+    button: "left",
+    x: 5,
+    y: 1,
+    screenX: 5,
+    screenY: 1,
+    width: 84,
+    height: 10,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.equal(bashClick?.handled, true);
+  const expandedBash = assertTranslucentCard(bashComp.render(84), 84, true);
+  assert.match(expandedBash, /line-1\b/);
+  assert.match(expandedBash, /收起/);
+
+  const excludedErr = new BashExecutionComponent("false", fakeUi, true, 1);
+  excludedErr.setComplete(1, false);
+  const errCard = assertTranslucentCard(excludedErr.render(84), 84, true);
+  assert.match(errCard, /✕ \$ false/);
+  assert.match(errCard, /不入上下文/);
+  assert.match(errCard, /退出码 1/);
 });
 
 test("only activates in TUI mode and cleanly restores native prototypes on session_shutdown", async () => {

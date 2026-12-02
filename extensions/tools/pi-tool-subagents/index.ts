@@ -826,7 +826,7 @@ export default function (
     const output = (snap.structuredResult?.json ?? snap.finalText)?.trim();
     if (snap.status === "error" && (!output || isAborted)) {
       if (!isAborted) {
-        ui?.notify(`by the way “${snap.title}” failed`, "error");
+        ui?.notify(`顺便问「${snap.title}」执行失败`, "error");
       }
       return;
     }
@@ -845,8 +845,8 @@ export default function (
     });
     ui?.notify(
       snap.status === "error"
-        ? `by the way “${snap.title}” failed — reopen it with /subagents`
-        : `by the way “${snap.title}” answered — reopen it with /subagents`,
+        ? `顺便问「${snap.title}」执行失败 — 可通过 /subagents 重新查看`
+        : `顺便问「${snap.title}」已回复 — 可通过 /subagents 重新查看`,
       snap.status === "error" ? "error" : "info",
     );
   };
@@ -1825,7 +1825,7 @@ export default function (
   const runByTheWay = async (rawArgs: string, ctx: ExtensionCommandContext) => {
     if (ctx.mode !== "tui") {
       if (ctx.hasUI)
-        ctx.ui.notify("by the way is only available in the TUI", "error");
+        ctx.ui.notify("「顺便问」仅在 TUI 模式下可用", "error");
       return;
     }
 
@@ -1864,7 +1864,7 @@ export default function (
       if (ctx.mode !== "tui") {
         if (ctx.hasUI)
           ctx.ui.notify(
-            "Subagent takeover is only available in the TUI",
+            "子代理接管界面仅在 TUI 模式下可用",
             "error",
           );
         return;
@@ -1875,7 +1875,7 @@ export default function (
         !manager.view.childExecutionAdmission?.()?.enabled
       ) {
         ctx.ui.notify(
-          "No subagents yet. The agent spawns them with subagent_spawn.",
+          "当前还没有子代理（助手调用 subagent_spawn 后会显示在这里）",
           "info",
         );
         return;

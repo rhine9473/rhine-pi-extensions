@@ -39,8 +39,11 @@ const {
   formatCost,
   formatModelLabel,
   formatTokens,
+  getSupportedThinkingLevels,
+  nextThinkingLevel,
   renderContextBar,
   renderFooterLines,
+  renderFooterWithHitZones,
 } = await jiti.import(path.join(here, "index.ts"));
 
 test("formats model names, cost boundaries, hairline context bars, and sheds gracefully across widths", () => {
@@ -136,14 +139,25 @@ test("formats model names, cost boundaries, hairline context bars, and sheds gra
   assert.match(stripVTControlCharacters(anomalous[1]), /2 个子代理运行中/);
 });
 
-test("installs via official ctx.ui.setFooter in TUI mode and restores on session_shutdown", async () => {
+test("installs via official ctx.ui.setFooter in TUI mode, cycles thinking on click, and restores on session_shutdown", async () => {
   const listeners = new Map();
+  let thinkingLevel = "medium";
   piUiFooterExtension({
     on(event, fn) {
       listeners.set(event, [...(listeners.get(event) ?? []), fn]);
     },
-    getThinkingLevel: () => "medium",
+    getThinkingLevel: () => thinkingLevel,
+    setThinkingLevel: (lvl) => {
+      thinkingLevel = lvl;
+    },
   });
+
+  const geminiMap = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null };
+  assert.deepEqual(
+    getSupportedThinkingLevels({ reasoning: true, thinkingLevelMap: geminiMap }),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.equal(nextThinkingLevel({ reasoning: true, thinkingLevelMap: geminiMap }, "xhigh"), "low");
 
   let installedFactory;
   let unsubscribed = false;
@@ -153,7 +167,14 @@ test("installs via official ctx.ui.setFooter in TUI mode and restores on session
     mode: "tui",
     hasUI: true,
     cwd: process.cwd(),
-    model: { id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "antigravity", reasoning: true, contextWindow: 1_000_000 },
+    model: {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      provider: "antigravity",
+      reasoning: true,
+      contextWindow: 1_000_000,
+      thinkingLevelMap: geminiMap,
+    },
     getContextUsage: () => ({ tokens: 120_000, contextWindow: 1_000_000, percent: 12 }),
     sessionManager: {
       getCwd: () => process.cwd(),
@@ -191,8 +212,43 @@ test("installs via official ctx.ui.setFooter in TUI mode and restores on session
   assert.match(rendered[0], /Gemini 4 Neon · medium/);
   assert.match(rendered[0], /━─────────  12\.0%/);
 
+  // Clicking on the thinking level label cycles medium -> high without stealing focus
+  const { hitZones } = renderFooterWithHitZones({
+    width: 100,
+    cwd: ctx.cwd,
+    branch: "main",
+    model: ctx.model,
+    thinkingLevel,
+    contextUsage: ctx.getContextUsage(),
+    usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    extensionStatuses: new Map(),
+    theme,
+  });
+  assert.ok(hitZones.thinking);
+  const clickMiss = comp.handleMouse({ type: "click", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 100, height: 1, shift: false, alt: false, ctrl: false });
+  assert.equal(clickMiss, undefined);
+  assert.equal(thinkingLevel, "medium");
+
+  const clickHit = comp.handleMouse({
+    type: "click",
+    button: "left",
+    x: hitZones.thinking.start + 1,
+    y: 0,
+    screenX: hitZones.thinking.start + 1,
+    screenY: 23,
+    width: 100,
+    height: 1,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.equal(clickHit?.handled, true);
+  assert.equal(clickHit?.focus, false);
+  assert.equal(thinkingLevel, "high");
+  assert.match(stripVTControlCharacters(comp.render(100)[0]), /Gemini 4 Neon · high/);
+
   onBranchCb();
-  assert.equal(renderRequested, 1);
+  assert.equal(renderRequested, 2);
   comp.dispose();
   assert.equal(unsubscribed, true);
 

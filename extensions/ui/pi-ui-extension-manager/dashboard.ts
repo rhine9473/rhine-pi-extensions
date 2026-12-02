@@ -1,5 +1,5 @@
 import type { KeybindingsManager, Theme } from '@earendil-works/pi-coding-agent';
-import { Input, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable } from '@earendil-works/pi-tui';
+import { Input, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TuiMouseEvent, type TuiMouseEventResult } from '@earendil-works/pi-tui';
 
 export type DashboardRow = {
   id: string;
@@ -46,6 +46,16 @@ export class ManagerDashboard implements Component, Focusable {
   private detailOffset = 0;
   private detailPage = 1;
   private detailMax = 0;
+  private lastTabRow = -1;
+  private lastExtTabEnd = 0;
+  private lastPkgTabStart = 0;
+  private lastPkgTabEnd = 0;
+  private lastBodyStartRow = 5;
+  private lastBodyHeight = 0;
+  private lastListHeight = 0;
+  private lastDetailStartCol = -1;
+  private lastDetailStartRow = -1;
+  private lastListRowIds: (string | undefined)[] = [];
 
   constructor(
     readonly model: DashboardModel,
@@ -171,6 +181,79 @@ export class ManagerDashboard implements Component, Focusable {
     this.changed();
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.finished) return undefined;
+    const inBody = event.y >= this.lastBodyStartRow && event.y < this.lastBodyStartRow + this.lastBodyHeight;
+    const overDetail = inBody && (
+      this.lastDetailStartCol >= 0
+        ? event.x >= this.lastDetailStartCol
+        : this.lastDetailStartRow >= 0 && event.y >= this.lastDetailStartRow
+    );
+
+    if (event.type === 'wheel' && event.wheelDelta) {
+      if (overDetail) {
+        const step = event.wheelDelta > 0 ? 2 : -2;
+        const next = Math.max(0, Math.min(this.detailMax, this.detailOffset + step));
+        const changed = next !== this.detailOffset;
+        this.detailOffset = next;
+        if (changed) this.changed();
+        return { handled: true, render: changed };
+      }
+      const rows = this.visibleRows();
+      if (!rows.length) return { handled: true, render: false };
+      const currentIdx = Math.max(0, rows.findIndex((row) => row.id === this.state.selectedId));
+      const delta = event.wheelDelta < 0 ? -1 : 1;
+      const nextIdx = Math.max(0, Math.min(rows.length - 1, currentIdx + delta));
+      const changed = nextIdx !== currentIdx;
+      if (changed) {
+        this.state.selectedId = rows[nextIdx]!.id;
+        this.changed();
+      }
+      return { handled: true, render: changed };
+    }
+
+    if (event.type === 'click' && event.button === 'left') {
+      if (this.searching && event.y !== this.lastTabRow + 1) {
+        this.endSearch(false);
+      }
+      if (this.lastTabRow >= 0 && event.y === this.lastTabRow) {
+        if (event.x >= 1 && event.x < this.lastExtTabEnd && this.state.view !== 'extensions') {
+          this.state.view = 'extensions';
+          this.visibleRows();
+          this.changed();
+          return { handled: true, render: true };
+        }
+        if (event.x >= this.lastPkgTabStart && event.x < this.lastPkgTabEnd && this.state.view !== 'packages') {
+          this.state.view = 'packages';
+          this.visibleRows();
+          this.changed();
+          return { handled: true, render: true };
+        }
+        return { handled: true, render: false };
+      }
+      if (inBody && !overDetail) {
+        const rowOffset = event.y - this.lastBodyStartRow;
+        if (rowOffset >= 0 && rowOffset < this.lastListHeight) {
+          const rowId = this.lastListRowIds[rowOffset];
+          if (rowId) {
+            if (rowId !== this.state.selectedId) {
+              this.state.selectedId = rowId;
+              this.changed();
+              return { handled: true, render: true };
+            }
+            if ((event.clickCount ?? 1) >= 2) {
+              const selected = this.visibleRows().find((r) => r.id === rowId);
+              if (selected?.type === 'package') this.emit('open', rowId);
+            }
+            return { handled: true, render: false };
+          }
+        }
+      }
+      return { handled: true, render: false };
+    }
+    return undefined;
+  }
+
   private packageActionAllowed(row: DashboardRow | undefined, action: 'update' | 'remove') {
     return row?.type === 'package' && !row.protected && (action === 'update'
       ? row.canUpdate !== false && row.kind !== 'local'
@@ -182,12 +265,16 @@ export class ManagerDashboard implements Component, Focusable {
   }
 
   private listLines(rows: DashboardRow[], width: number, height: number) {
-    if (!rows.length) return [this.theme.fg('warning', '没有匹配项'), this.theme.fg('dim', '/ 修改搜索')].slice(0, height);
+    if (!rows.length) {
+      this.lastListRowIds = [];
+      return [this.theme.fg('warning', '没有匹配项'), this.theme.fg('dim', '/ 修改搜索')].slice(0, height);
+    }
     const grouped = rows.some((row) => row.group);
+    const ungroupedVisible = Math.max(1, height - (rows.length > height ? 1 : 0));
     const list = new SelectList(rows.map((row) => ({
       value: row.id,
       label: `[${this.status(row)}] ${row.name} · ${row.type === 'resource' && row.packageName ? row.packageName : kindLabels[row.kind] ?? row.kind}`,
-    })), grouped ? rows.length : Math.max(1, height - (rows.length > height ? 1 : 0)), {
+    })), grouped ? rows.length : ungroupedVisible, {
       selectedPrefix: (text) => this.theme.fg('accent', text),
       selectedText: (text) => this.theme.fg('accent', this.theme.bold(truncateToWidth(text, width, '…', true))),
       description: (text) => this.theme.fg('muted', text),
@@ -197,8 +284,16 @@ export class ManagerDashboard implements Component, Focusable {
     const selected = rows.findIndex((row) => row.id === this.state.selectedId);
     list.setSelectedIndex(selected);
     const rendered = list.render(width);
-    if (!grouped) return rendered.slice(0, height);
-    if (height <= 1) return [rendered[selected]];
+    if (!grouped) {
+      const startIndex = Math.max(0, Math.min(selected - Math.floor(ungroupedVisible / 2), rows.length - ungroupedVisible));
+      const count = Math.min(ungroupedVisible, rows.length);
+      this.lastListRowIds = Array.from({ length: count }, (_, i) => rows[startIndex + i]?.id);
+      return rendered.slice(0, height);
+    }
+    if (height <= 1) {
+      this.lastListRowIds = [rows[selected]?.id];
+      return [rendered[selected]];
+    }
     const key = (row: DashboardRow) => (row.group ?? '其他来源').toLocaleLowerCase();
     const counts = new Map<string, number>();
     for (const row of rows) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
@@ -216,6 +311,7 @@ export class ManagerDashboard implements Component, Focusable {
     };
     let visible = viewport();
     while (!visible.some((entry) => !entry.heading && entry.row.id === this.state.selectedId)) { start++; visible = viewport(); }
+    this.lastListRowIds = visible.map((entry) => entry.heading ? undefined : entry.row.id);
     return visible.map((entry) => entry.text);
   }
 
@@ -282,7 +378,9 @@ export class ManagerDashboard implements Component, Focusable {
       : `${th.fg('accent', scope)} · ${changes}${this.model.needsReload ? th.fg('warning', ' · 待重载') : ''}`;
     const extensionTab = `扩展 ${resources.length}`;
     const packageTab = `包 ${packages}`;
-    const tabs = `${this.state.view === 'extensions' ? th.fg('accent', th.bold(`[${extensionTab}]`)) : th.fg('muted', extensionTab)}  ${this.state.view === 'packages' ? th.fg('accent', th.bold(`[${packageTab}]`)) : th.fg('muted', packageTab)}${inner >= 46 ? th.fg('dim', ` · 启用 ${resources.filter((row) => row.enabled).length}/${resources.length}`) : ''}`;
+    const extTabText = this.state.view === 'extensions' ? th.fg('accent', th.bold(`[${extensionTab}]`)) : th.fg('muted', extensionTab);
+    const pkgTabText = this.state.view === 'packages' ? th.fg('accent', th.bold(`[${packageTab}]`)) : th.fg('muted', packageTab);
+    const tabs = `${extTabText}  ${pkgTabText}${inner >= 46 ? th.fg('dim', ` · 启用 ${resources.filter((row) => row.enabled).length}/${resources.length}`) : ''}`;
     const position = `${rows.length ? rows.findIndex((row) => row.id === this.state.selectedId) + 1 : 0}/${rows.length}`;
     const search = this.searching ? this.input.render(inner)[0] : th.fg('dim', selected?.group && narrow
       ? `${selected.group} · ${position}`
@@ -290,23 +388,39 @@ export class ManagerDashboard implements Component, Focusable {
     const header = [meta, tabs, search];
     const bodyHeight = Math.max(1, height - header.length - footer.length - 4);
     const body: string[] = [];
+    let listHeightUsed = bodyHeight;
+    let detailStartCol = -1;
+    let detailStartRowInBody = -1;
     if (inner >= 70) {
       const left = Math.floor((inner - 3) * 0.48);
       const right = inner - left - 3;
+      detailStartCol = 1 + left + 2;
       const list = this.listLines(rows, left, bodyHeight);
       const details = this.detailLines(selected, right, bodyHeight);
       for (let i = 0; i < bodyHeight; i++) body.push(fit(list[i] ?? '', left) + th.fg('border', ' │ ') + fit(details[i] ?? '', right));
     } else {
       const detailHeight = bodyHeight >= 6 ? Math.min(5, Math.floor(bodyHeight / 3)) : bodyHeight >= 3 && !rows.some((row) => row.group) ? 1 : 0;
       const listHeight = bodyHeight - detailHeight - (detailHeight ? 1 : 0);
+      listHeightUsed = listHeight;
+      if (detailHeight) detailStartRowInBody = listHeight + 1;
       const list = this.listLines(rows, inner, listHeight);
       for (let i = 0; i < listHeight; i++) body.push(list[i] ?? '');
       if (detailHeight) body.push(th.fg('border', '─'.repeat(inner)), ...this.detailLines(selected, inner, detailHeight));
       while (body.length < bodyHeight) body.push('');
     }
     const lines = [border('╭', '╮', ' 扩展管理 '), ...header.map(frame), border('├', '┤'), ...body.map(frame), border('├', '┤'), ...footer.map((line) => frame(th.fg('dim', line))), border('╰', '╯')];
+    const compact = lines.length > height;
+    this.lastTabRow = compact ? -1 : 2;
+    this.lastExtTabEnd = 1 + visibleWidth(extTabText);
+    this.lastPkgTabStart = this.lastExtTabEnd + 2;
+    this.lastPkgTabEnd = this.lastPkgTabStart + visibleWidth(pkgTabText);
+    this.lastBodyStartRow = compact ? 1 : 1 + header.length + 1;
+    this.lastBodyHeight = bodyHeight;
+    this.lastListHeight = listHeightUsed;
+    this.lastDetailStartCol = detailStartCol;
+    this.lastDetailStartRow = detailStartRowInBody >= 0 ? this.lastBodyStartRow + detailStartRowInBody : -1;
     // Tiny terminals still retain the current selection and the exit hint.
-    const result = lines.length > height ? [lines[0], ...body.map(frame), ...footer.map((line) => frame(line)), lines.at(-1)!].slice(-height) : lines;
+    const result = compact ? [lines[0], ...body.map(frame), ...footer.map((line) => frame(line)), lines.at(-1)!].slice(-height) : lines;
     return result.map((line) => truncateToWidth(line, width, ''));
   }
 }

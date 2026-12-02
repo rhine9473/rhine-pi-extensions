@@ -11,6 +11,8 @@ import {
   matchesKey,
   type SelectItem,
   SelectList,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -836,6 +838,13 @@ async function showSessionPicker(
         return padAnsiRight(`${left}${" ".repeat(gap)}${rightMeta}`, innerWidth);
       };
 
+      let lastLayoutMode: "split" | "single" = "split";
+      let lastSplitCol = 40;
+      let lastListRowStart = 3;
+      let lastListVisibleStartIndex = 0;
+      let lastListVisibleCount = 0;
+      let lastPreviewMaxScroll = 0;
+
       const renderSinglePane = (width: number): string[] => {
         const innerWidth = Math.max(20, width - 2);
         const termRows = Math.max(12, tui.terminal?.rows ?? 24);
@@ -843,9 +852,15 @@ async function showSessionPicker(
         const contentHeight = Math.max(4, termRows - 6);
         const filterRows = renderFilter(innerWidth);
         const listHeight = Math.max(1, contentHeight - filterRows.length);
+        lastLayoutMode = "single";
+        lastSplitCol = width;
+        lastListRowStart = 1 + filterRows.length;
+        lastPreviewMaxScroll = 0;
 
         let bodyLines: string[] = [];
         if (isLoading) {
+          lastListVisibleStartIndex = 0;
+          lastListVisibleCount = 0;
           bodyLines = [...filterRows, "", theme.fg("muted", "  正在加载会话…")];
         } else {
           const scrollRows = filteredEntries.length > listHeight ? 1 : 0;
@@ -865,7 +880,13 @@ async function showSessionPicker(
           const selectedIndex = filteredEntries.findIndex(
             (entry) => entry.session.path === selectedPath,
           );
-          selectList.setSelectedIndex(selectedIndex >= 0 ? selectedIndex : 0);
+          const safeSelected = selectedIndex >= 0 ? selectedIndex : 0;
+          selectList.setSelectedIndex(safeSelected);
+          lastListVisibleStartIndex = Math.max(
+            0,
+            Math.min(safeSelected - Math.floor(effectiveVisible / 2), filteredEntries.length - effectiveVisible),
+          );
+          lastListVisibleCount = Math.min(effectiveVisible, filteredEntries.length);
           selectList.onSelect = (item) =>
             finishPicker(sessionByPath.get(item.value) ?? null);
           selectList.onCancel = () => finishPicker(null);
@@ -934,9 +955,14 @@ async function showSessionPicker(
         const contentHeight = Math.max(8, termRows - 4);
         const filterRows = renderFilter(innerListWidth);
         const listHeight = Math.max(1, contentHeight - filterRows.length);
+        lastLayoutMode = "split";
+        lastSplitCol = 1 + innerListWidth + 1;
+        lastListRowStart = 1 + filterRows.length;
 
         let leftLines: string[] = [];
         if (isLoading) {
+          lastListVisibleStartIndex = 0;
+          lastListVisibleCount = 0;
           leftLines.push(...filterRows);
           leftLines.push("");
           leftLines.push(theme.fg("muted", "  正在加载会话…"));
@@ -965,7 +991,13 @@ async function showSessionPicker(
           const selectedIndex = filteredEntries.findIndex(
             (entry) => entry.session.path === selectedPath,
           );
-          selectList.setSelectedIndex(selectedIndex >= 0 ? selectedIndex : 0);
+          const safeSelected = selectedIndex >= 0 ? selectedIndex : 0;
+          selectList.setSelectedIndex(safeSelected);
+          lastListVisibleStartIndex = Math.max(
+            0,
+            Math.min(safeSelected - Math.floor(effectiveVisible / 2), filteredEntries.length - effectiveVisible),
+          );
+          lastListVisibleCount = Math.min(effectiveVisible, filteredEntries.length);
           selectList.onSelect = (item) =>
             finishPicker(sessionByPath.get(item.value) ?? null);
           selectList.onCancel = () => finishPicker(null);
@@ -991,6 +1023,7 @@ async function showSessionPicker(
           },
           focus,
         );
+        lastPreviewMaxScroll = renderedPreview.maxScroll;
         previewScrollOffset = Math.min(
           previewScrollOffset,
           renderedPreview.maxScroll,
@@ -1144,10 +1177,7 @@ async function showSessionPicker(
             }
 
             const pageSize = Math.max(4, (tui.terminal?.rows ?? 24) - 4);
-            if (
-              matchesKey(data, Key.pageDown) ||
-              matchesKey(data, Key.ctrl("d"))
-            ) {
+            if (matchesKey(data, Key.pageDown)) {
               previewScrollOffset += pageSize;
               tui.requestRender();
               return;
@@ -1232,6 +1262,71 @@ async function showSessionPicker(
             selectList.handleInput(data);
             tui.requestRender();
           }
+        },
+        handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+          if (isLoading || confirmingDeletePath) {
+            return { handled: true, render: false };
+          }
+          const inPreview = lastLayoutMode === "split" && event.x >= lastSplitCol;
+          if (event.type === "wheel" && event.wheelDelta) {
+            if (inPreview) {
+              const step = event.wheelDelta > 0 ? 3 : -3;
+              const next = Math.max(0, Math.min(lastPreviewMaxScroll, previewScrollOffset + step));
+              const changed = next !== previewScrollOffset;
+              previewScrollOffset = next;
+              if (changed) tui.requestRender();
+              return { handled: true, render: changed };
+            }
+            if (filteredEntries.length === 0) return { handled: true, render: false };
+            const currentIdx = Math.max(
+              0,
+              filteredEntries.findIndex((entry) => entry.session.path === selectedPath),
+            );
+            const delta = event.wheelDelta < 0 ? -1 : 1;
+            const nextIdx = Math.max(0, Math.min(filteredEntries.length - 1, currentIdx + delta));
+            if (nextIdx !== currentIdx) {
+              focus = "list";
+              setSelectedPath(filteredEntries[nextIdx]?.session.path);
+              tui.requestRender();
+              return { handled: true, render: true };
+            }
+            return { handled: true, render: false };
+          }
+
+          if (event.type === "click" && event.button === "left") {
+            if (inPreview) {
+              if (focus !== "preview") {
+                focus = "preview";
+                tui.requestRender();
+                return { handled: true, render: true };
+              }
+              return { handled: true, render: false };
+            }
+            let changed = false;
+            if (focus !== "list") {
+              focus = "list";
+              changed = true;
+            }
+            if (
+              event.y >= lastListRowStart &&
+              event.y < lastListRowStart + lastListVisibleCount
+            ) {
+              const clickedIdx = lastListVisibleStartIndex + (event.y - lastListRowStart);
+              const entry = filteredEntries[clickedIdx];
+              if (entry) {
+                if (entry.session.path === selectedPath || (event.clickCount ?? 1) >= 2) {
+                  finishPicker(entry.session);
+                  return { handled: true };
+                }
+                setSelectedPath(entry.session.path);
+                tui.requestRender();
+                return { handled: true, render: true };
+              }
+            }
+            if (changed) tui.requestRender();
+            return { handled: true, render: changed };
+          }
+          return undefined;
         },
       };
     },

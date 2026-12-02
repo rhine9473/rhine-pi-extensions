@@ -16,10 +16,45 @@ import type {
   ReadonlyFooterDataProvider,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  type Component,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  truncateToWidth,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 
 const LOW_CACHE_HIT_THRESHOLD = 25;
 const LOW_CACHE_MIN_PROMPT_TOKENS = 10_000;
+const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type ThinkingLevelValue = (typeof EXTENDED_THINKING_LEVELS)[number];
+
+export interface FooterHitZones {
+  thinking?: { start: number; end: number };
+}
+
+export function getSupportedThinkingLevels(
+  model: { reasoning?: boolean; thinkingLevelMap?: Record<string, string | null | undefined> } | undefined,
+): ThinkingLevelValue[] {
+  if (!model?.reasoning) return ["off"];
+  return EXTENDED_THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null) return false;
+    if (level === "xhigh" || level === "max") return mapped !== undefined;
+    return true;
+  });
+}
+
+export function nextThinkingLevel(
+  model: { reasoning?: boolean; thinkingLevelMap?: Record<string, string | null | undefined> } | undefined,
+  currentLevel: string | undefined,
+): ThinkingLevelValue | undefined {
+  if (!model?.reasoning) return undefined;
+  const levels = getSupportedThinkingLevels(model);
+  if (levels.length <= 1) return undefined;
+  const idx = levels.indexOf((currentLevel ?? "off") as ThinkingLevelValue);
+  return levels[(idx + 1) % levels.length];
+}
 
 export interface FooterUsageTotals {
   input: number;
@@ -174,19 +209,26 @@ export function collectSessionUsageTotals(entries: readonly unknown[]): FooterUs
   return { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate, latestPromptTokens };
 }
 
-export function renderFooterLines(params: {
+export function renderFooterWithHitZones(params: {
   width: number;
   cwd: string;
   branch: string | null;
   sessionName?: string;
-  model?: { id: string; name?: string; provider?: string; reasoning?: boolean; contextWindow?: number };
+  model?: {
+    id: string;
+    name?: string;
+    provider?: string;
+    reasoning?: boolean;
+    contextWindow?: number;
+    thinkingLevelMap?: Record<string, string | null | undefined>;
+  };
   thinkingLevel?: string;
   availableProviderCount?: number;
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null };
   usageTotals: FooterUsageTotals;
   extensionStatuses: ReadonlyMap<string, string>;
   theme: Theme;
-}): string[] {
+}): { lines: string[]; hitZones: FooterHitZones } {
   const {
     width,
     cwd,
@@ -209,10 +251,14 @@ export function renderFooterLines(params: {
   const sessionPart = sessionName?.trim() ? theme.fg("muted", sessionName.trim()) : undefined;
 
   const modelName = formatModelLabel(model);
-  let modelPart = theme.fg("text", modelName);
+  const modelNameStyled = theme.fg("text", modelName);
+  let modelPart = modelNameStyled;
+  let thinkingOffsetInRight: { start: number; end: number } | undefined;
   if (model?.reasoning) {
     const lvl = thinkingLevel || "off";
     const lvlStyled = lvl === "off" ? theme.fg("dim", "思考关") : theme.fg("muted", lvl);
+    const start = visibleWidth(modelNameStyled) + visibleWidth(dot);
+    thinkingOffsetInRight = { start, end: start + visibleWidth(lvlStyled) };
     modelPart += `${dot}${lvlStyled}`;
   }
 
@@ -286,13 +332,16 @@ export function renderFooterLines(params: {
 
   const minGap = 2;
   let mainLine = "";
+  let rightStartCol = -1;
   for (const tier of tiers) {
     const left = buildLeft(tier);
     const right = buildRight(tier);
     const lw = visibleWidth(left);
     const rw = visibleWidth(right);
     if (lw + minGap + rw <= innerWidth) {
-      mainLine = `${pad}${left}${" ".repeat(innerWidth - lw - rw)}${right}`;
+      const gap = innerWidth - lw - rw;
+      mainLine = `${pad}${left}${" ".repeat(gap)}${right}`;
+      rightStartCol = pad.length + lw + gap;
       break;
     }
   }
@@ -308,8 +357,19 @@ export function renderFooterLines(params: {
       const clippedLeft = truncateToWidth(dirPart, innerWidth - rw - minGap, "…");
       const gap = Math.max(minGap, innerWidth - visibleWidth(clippedLeft) - rw);
       mainLine = `${pad}${clippedLeft}${" ".repeat(gap)}${fallbackRight}`;
+      rightStartCol = pad.length + visibleWidth(clippedLeft) + gap;
     } else {
       mainLine = `${pad}${truncateToWidth(fallbackRight, innerWidth, "…")}`;
+      rightStartCol = pad.length;
+    }
+  }
+
+  const hitZones: FooterHitZones = {};
+  if (thinkingOffsetInRight && rightStartCol >= 0) {
+    const start = rightStartCol + thinkingOffsetInRight.start;
+    const end = rightStartCol + thinkingOffsetInRight.end;
+    if (end <= safeWidth) {
+      hitZones.thinking = { start: Math.max(0, start - 1), end: Math.min(safeWidth, end + 1) };
     }
   }
 
@@ -323,7 +383,14 @@ export function renderFooterLines(params: {
     lines.push(`${pad}${truncateToWidth(statusLine, innerWidth, theme.fg("dim", "…"))}`);
   }
 
-  return lines.map((line) => (visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth, "") : line));
+  return {
+    lines: lines.map((line) => (visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth, "") : line)),
+    hitZones,
+  };
+}
+
+export function renderFooterLines(params: Parameters<typeof renderFooterWithHitZones>[0]): string[] {
+  return renderFooterWithHitZones(params).lines;
 }
 
 export default function piUiFooterExtension(pi: ExtensionAPI) {
@@ -352,6 +419,8 @@ export default function piUiFooterExtension(pi: ExtensionAPI) {
         return cachedTotals;
       };
 
+      let lastHitZones: FooterHitZones = {};
+
       const component: Component & { dispose(): void } = {
         render(width: number) {
           const curCtx = activeCtx ?? ctx;
@@ -359,7 +428,7 @@ export default function piUiFooterExtension(pi: ExtensionAPI) {
           const sessionName = curCtx.sessionManager?.getSessionName?.();
           const contextUsage = curCtx.getContextUsage?.();
           const thinkingLevel = pi.getThinkingLevel?.();
-          return renderFooterLines({
+          const result = renderFooterWithHitZones({
             width,
             cwd,
             branch: footerData.getGitBranch(),
@@ -372,6 +441,19 @@ export default function piUiFooterExtension(pi: ExtensionAPI) {
             extensionStatuses: footerData.getExtensionStatuses(),
             theme,
           });
+          lastHitZones = result.hitZones;
+          return result.lines;
+        },
+        handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+          if (event.type !== "click" || event.button !== "left" || event.y !== 0) return undefined;
+          const zone = lastHitZones.thinking;
+          if (!zone || event.x < zone.start || event.x >= zone.end) return undefined;
+          const curCtx = activeCtx ?? ctx;
+          const next = nextThinkingLevel(curCtx.model, pi.getThinkingLevel?.());
+          if (!next || typeof pi.setThinkingLevel !== "function") return undefined;
+          pi.setThinkingLevel(next);
+          tui.requestRender();
+          return { handled: true, focus: false, render: true };
         },
         invalidate() {
           cachedEntryCount = -1;

@@ -11,6 +11,7 @@
  */
 
 import {
+  BashExecutionComponent,
   BranchSummaryMessageComponent,
   CompactionSummaryMessageComponent,
   CustomMessageComponent,
@@ -71,7 +72,7 @@ function trimOuterBlankLines(lines: readonly string[]): string[] {
 function frameCard(params: {
   width: number;
   outputPad: number;
-  borderToken: "border" | "borderMuted" | "borderAccent";
+  borderToken: "border" | "borderMuted" | "borderAccent" | "warning" | "error";
   badge: string;
   meta?: string;
   bodyLines: readonly string[];
@@ -403,6 +404,114 @@ export function installSystemCards(getTheme: () => Theme | undefined): void {
         }
       },
       false,
+    ),
+  );
+
+  // 5. BashExecutionComponent (`!` / `!!` user shell commands)
+  patches.push(
+    saveAndPatchRender(
+      BashExecutionComponent,
+      function (width, orig) {
+        const fallback = () => (orig ? orig.call(this, width) : []);
+        const theme = getTheme();
+        const pad = getBoxOutputPad(this);
+        const contentWidth = width - pad * 2 - 4;
+        if (!theme || width < 24 || contentWidth < 10) return fallback();
+
+        try {
+          const self = this as {
+            command?: string;
+            outputLines?: string[];
+            status?: "running" | "complete" | "cancelled" | "error";
+            exitCode?: number | null;
+            expanded?: boolean;
+            colorKey?: "dim" | "bashMode";
+            truncationResult?: { truncated?: boolean };
+            fullOutputPath?: string;
+            fullOutputError?: string;
+          };
+          const command = (self.command ?? "").replace(/[\r\n\t]+/g, " ").trim();
+          const status = self.status ?? "running";
+          const expanded = Boolean(self.expanded);
+          const excluded = self.colorKey === "dim";
+          const rawOutput = Array.isArray(self.outputLines) ? self.outputLines.join("\n") : "";
+          const cleanLines = rawOutput ? rawOutput.split("\n") : [];
+          const PREVIEW_LINES = 20;
+          const hiddenCount = Math.max(0, cleanLines.length - PREVIEW_LINES);
+          const shownLines = expanded || hiddenCount === 0 ? cleanLines : cleanLines.slice(-PREVIEW_LINES);
+
+          let borderToken: "border" | "borderMuted" | "warning" | "error" = excluded ? "borderMuted" : "border";
+          let icon: string;
+          const cmdColor = excluded ? "muted" : "bashMode";
+          if (status === "running") {
+            borderToken = "warning";
+            icon = theme.fg("warning", "…");
+          } else if (status === "cancelled") {
+            borderToken = "borderMuted";
+            icon = theme.fg("muted", "■");
+          } else if (status === "error") {
+            borderToken = "error";
+            icon = theme.fg("error", "✕");
+          } else {
+            icon = theme.fg("success", "✓");
+          }
+          const badge = `${icon} ${theme.fg(cmdColor, theme.bold(`$ ${command}`))}`;
+
+          const key = expandKeyLabel();
+          const metaParts: string[] = [];
+          if (excluded) metaParts.push("不入上下文");
+          if (status === "running") {
+            metaParts.push("运行中 · Esc 取消");
+          } else if (status === "cancelled") {
+            metaParts.push("已中止");
+          } else if (status === "error") {
+            metaParts.push(`退出码 ${self.exitCode ?? "?"}`);
+          }
+          if (hiddenCount > 0) {
+            metaParts.push(`${key} ${expanded ? "收起" : "展开"}`);
+          } else if (status === "complete" && cleanLines.length > 0) {
+            metaParts.push(`${cleanLines.length} 行`);
+          }
+
+          const bodyLines: string[] = [];
+          if (shownLines.length > 0) {
+            const styled = shownLines.map((line) => theme.fg("muted", line)).join("\n");
+            bodyLines.push(...new Text(styled, 0, 0).render(contentWidth));
+          } else if (status === "running") {
+            bodyLines.push(theme.fg("muted", "正在执行…"));
+          } else {
+            bodyLines.push(theme.fg("dim", "(无输出)"));
+          }
+
+          if (hiddenCount > 0 && !expanded) {
+            bodyLines.push(theme.fg("dim", `… 已折叠前 ${hiddenCount} 行（点击或按 ${key} 展开）`));
+          }
+          if (self.truncationResult?.truncated) {
+            const truncMsg = self.fullOutputPath
+              ? `输出已截断，完整内容见 ${self.fullOutputPath}`
+              : self.fullOutputError
+                ? `输出已截断（写入完整日志失败：${self.fullOutputError}）`
+                : "输出已截断";
+            bodyLines.push(theme.fg("warning", truncMsg));
+          }
+
+          return [
+            "",
+            ...frameCard({
+              width,
+              outputPad: pad,
+              borderToken,
+              badge,
+              meta: metaParts.join(" · ") || undefined,
+              bodyLines,
+              theme,
+            }),
+          ];
+        } catch {
+          return fallback();
+        }
+      },
+      true,
     ),
   );
 
