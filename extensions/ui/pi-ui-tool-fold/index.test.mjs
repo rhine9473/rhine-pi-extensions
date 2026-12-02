@@ -141,7 +141,7 @@ test("folds 3 tools into a translucent rounded box and restores all on Ctrl+O", 
   // Leading spacer + top border + body + bottom border = 4 lines
   assert.equal(l1.length, 4, `expected rounded box, got ${JSON.stringify(l1)}`);
   assert.equal(l1[0], "");
-  assert.match(l1[1], /^ ╭─ ✓ 3 calls ─+ .* ─╮$/);
+  assert.match(l1[1], /^ ╭─ ✓ 3 次调用 ─+ .* ─╮$/);
   assert.match(l1[2], /^ │ read a\.ts, b\.ts · bash npm test\s+│$/);
   assert.match(l1[3], /^ ╰─+╯$/);
   assert.equal(l2.length, 0, "second tool must fold to 0 lines");
@@ -204,11 +204,11 @@ test("shows spinner while running, marks aborted without checkmark, and prefers 
   assert.match(runningText, /╭─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] bash/);
   assert.match(runningText, /1\/2/);
 
-  // Aborting mid-run must render ■ aborted, never ✓
+  // Aborting mid-run must render ■ 已中止, never ✓
   await h.emit("agent_end", {});
   const abortedText = stripAnsi(c1.render(100).join("\n"));
-  assert.match(abortedText, /╭─ ■ 2 calls/);
-  assert.match(abortedText, /aborted/);
+  assert.match(abortedText, /╭─ ■ 2 次调用/);
+  assert.match(abortedText, /已中止/);
   assert.doesNotMatch(abortedText, /✓/);
 
   // Error result skips banner stdout and surfaces real error line inside the box
@@ -222,7 +222,7 @@ test("shows spinner while running, marks aborted without checkmark, and prefers 
   );
   const errLines = c1.render(100).map(stripAnsi);
   assert.equal(errLines.length, 5, "leading blank + top + targets + error detail + bottom");
-  assert.match(errLines[1], /╭─ ✕ 2 calls · 1 failed/);
+  assert.match(errLines[1], /╭─ ✕ 2 次调用 · 1 失败/);
   assert.match(errLines[3], /bash: Error: Command exited with code 1/);
   assert.match(errLines[3], /展开/);
 
@@ -267,7 +267,7 @@ test("folds restored historical sessions, keeps long path tail, and passes HTML 
   c2.updateResult({ content: [{ type: "text", text: "ok" }], durationMs: 250 }, false);
 
   const summary = stripAnsi(c1.render(120).join("\n"));
-  assert.match(summary, /╭─ ✓ 2 calls/);
+  assert.match(summary, /╭─ ✓ 2 次调用/);
   assert.match(summary, /bash npm test && git push origin main · read b\.ts/);
   assert.equal(c2.render(120).length, 0);
 
@@ -531,7 +531,7 @@ test("expanded cards suppress edit Box backgrounds, isolate SGR/OSC8, pass throu
   cAbort.markExecutionStarted();
   await h.emit("agent_end", {});
   cAbort.setExpanded(true);
-  assert.match(assertTranslucentCard(cAbort.render(80), 80)[1], /╭─ ■ bash .*aborted/);
+  assert.match(assertTranslucentCard(cAbort.render(80), 80)[1], /╭─ ■ bash .*已中止/);
 
   // 4. Image escape sequences pass through unframed and untruncated
   const kittySeq = "\x1b_Ga=T,f=100;AAAA\x1b\\";
@@ -610,7 +610,7 @@ test("folds and expands tools inside /btw and /subagents headless child sessions
   // Frame 1 collapsed: folds both tools immediately into one translucent rounded box with duration.
   const foldedRaw = transcriptRenderer.render(doc, 96, theme, { expanded: false });
   const foldedPlain = assertTranslucentCard(foldedRaw, 96).join("\n");
-  assert.match(foldedPlain, /╭─ ✓ 2 calls ─+ 0\.4s ─╮/);
+  assert.match(foldedPlain, /╭─ ✓ 2 次调用 ─+ 0\.4s ─╮/);
   assert.match(foldedPlain, /bash env \| grep -i "\^PI_" \| sort, pwd/);
 
   // Ctrl+O expanded in /btw page: renders each tool ONCE as a translucent rounded card.
@@ -627,7 +627,7 @@ test("folds and expands tools inside /btw and /subagents headless child sessions
 
   // Ctrl+O collapse again: returns to the single folded box.
   const refoldedRaw = transcriptRenderer.render(doc, 96, theme, { expanded: false });
-  assert.match(assertTranslucentCard(refoldedRaw, 96).join("\n"), /╭─ ✓ 2 calls/);
+  assert.match(assertTranslucentCard(refoldedRaw, 96).join("\n"), /╭─ ✓ 2 次调用/);
 
   await h.emit("session_shutdown", {});
 

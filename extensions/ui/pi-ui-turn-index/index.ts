@@ -25,6 +25,7 @@ const MIN_TERM_WIDTH = 80;
 const MIN_VIEWPORT_HEIGHT = 6;
 const HOVER_OPEN_DELAY_MS = 100;
 const FALLBACK_IDLE_HIDE_MS = 650;
+const WHEEL_BURST_MS = 500;
 const SGR_RESET = "\x1b[0m";
 
 function isMultiplexerEnv(): boolean {
@@ -231,6 +232,21 @@ function isCompactionNode(node: unknown): node is {
   return Boolean(msg && typeof msg.tokensBefore === "number" && typeof msg.summary === "string");
 }
 
+function isTurnTimeNode(node: unknown): node is {
+  entry?: {
+    customType?: string;
+    data?: { ms?: number; outcome?: string };
+  };
+} {
+  if (!node || typeof node !== "object") return false;
+  const obj = node as { entry?: { customType?: unknown; data?: { ms?: unknown } } };
+  return (
+    obj.entry?.customType === "turn-time" &&
+    typeof obj.entry.data?.ms === "number" &&
+    Number.isFinite(obj.entry.data.ms)
+  );
+}
+
 function extractFirstParagraph(text: string): string {
   const trimmed = text.trim();
   if (!trimmed) return "";
@@ -319,6 +335,7 @@ export function extractIndexFromScrollView(scrollView: ScrollViewLike): Extracte
     promptText: string;
     timestamp?: number;
     lastAssistantTs?: number;
+    turnTimeMs?: number;
     texts: string[];
     toolNames: string[];
     isError: boolean;
@@ -389,6 +406,12 @@ export function extractIndexFromScrollView(scrollView: ScrollViewLike): Extracte
       return true;
     }
 
+    if (isTurnTimeNode(child) && activeTurn) {
+      activeTurn.turnTimeMs = child.entry!.data!.ms;
+      activeTurn.endRow = Math.max(activeTurn.endRow, startRow + height);
+      return true;
+    }
+
     if (activeTurn && height > 0) {
       activeTurn.endRow = Math.max(activeTurn.endRow, startRow + height);
     }
@@ -403,10 +426,11 @@ export function extractIndexFromScrollView(scrollView: ScrollViewLike): Extracte
         endRow: Math.max(entry.endRow, nextStart),
       };
     }
-    const durationMs =
+    const fallbackDurationMs =
       entry.timestamp && entry.lastAssistantTs && entry.lastAssistantTs >= entry.timestamp
         ? entry.lastAssistantTs - entry.timestamp
         : undefined;
+    const durationMs = entry.turnTimeMs ?? fallbackDurationMs;
     return {
       kind: "turn",
       turnNumber: entry.turnNumber,
@@ -516,6 +540,18 @@ export function findNearestSlot(layout: RailLayout, row: number): RailSlot | und
   return best;
 }
 
+export function getBottomAnchorRow(viewportHeight: number): number {
+  return viewportHeight >= 10 ? viewportHeight - 1 : -1;
+}
+
+function hasStreamingTurn(items: readonly IndexItem[]): boolean {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.kind === "turn") return item.isStreaming;
+  }
+  return false;
+}
+
 export function renderRailLines(
   layout: RailLayout,
   viewportHeight: number,
@@ -523,13 +559,19 @@ export function renderRailLines(
   undoItemIndex: number,
   scrollTop: number,
   theme: Theme,
+  hasStreaming = false,
 ): string[] {
   const lines: string[] = [];
   const viewEnd = scrollTop + viewportHeight;
+  const bottomRow = getBottomAnchorRow(viewportHeight);
   for (let r = 0; r < viewportHeight; r++) {
     const slot = layout.rowToSlot.get(r);
     if (!slot) {
-      lines.push(" ");
+      if (r === bottomRow) {
+        lines.push(theme.fg(hasStreaming ? "accent" : "dim", "▾"));
+      } else {
+        lines.push(" ");
+      }
       continue;
     }
     const { item, itemIndex } = slot;
@@ -586,9 +628,12 @@ export function renderPreviewCardLines(
     const clock = formatClock(item.timestamp);
     const label = clock ? `#${item.turnNumber}/${totalTurns} · ${clock}` : `#${item.turnNumber}/${totalTurns}`;
     headerLeft = ` ${theme.fg(item.isError ? "error" : "accent", label)} `;
+    const rightMeta: string[] = [];
+    if (item.toolCount > 0) rightMeta.push(`${item.toolCount} 工具`);
     const dur = formatDuration(item.durationMs);
-    if (dur) headerRight = ` ${dur} `;
-    else if (item.isStreaming) headerRight = " 回复中… ";
+    if (dur) rightMeta.push(dur);
+    else if (item.isStreaming) rightMeta.push("回复中…");
+    if (rightMeta.length > 0) headerRight = ` ${rightMeta.join(" · ")} `;
 
     const promptLines = wrapDisplayLines(item.promptText || "(空消息)", contentWidth, 2);
     for (const line of promptLines) {
@@ -632,6 +677,8 @@ export function renderPreviewWithFisheye(params: {
   activeItemIndex: number;
   undoItemIndex: number;
   theme: Theme;
+  bottomAnchorRow?: number;
+  hasStreaming?: boolean;
 }): string[] {
   const {
     item,
@@ -643,6 +690,8 @@ export function renderPreviewWithFisheye(params: {
     activeItemIndex,
     undoItemIndex,
     theme,
+    bottomAnchorRow = -1,
+    hasStreaming = false,
   } = params;
   const isUndoSlot = hoveredSlot.itemIndex === undoItemIndex && undoItemIndex !== activeItemIndex;
   const cardLines = renderPreviewCardLines(item, totalTurns, cardWidth, isUndoSlot, theme);
@@ -678,6 +727,74 @@ export function renderPreviewWithFisheye(params: {
         railSegment = `  ${theme.fg("dim", "┄")}`;
       } else {
         railSegment = `  ${theme.fg(slot.item.isError ? "error" : "dim", "─")}`;
+      }
+    } else if (bottomAnchorRow >= 0 && screenRow === bottomAnchorRow) {
+      railSegment = `  ${theme.fg(hasStreaming ? "accent" : "dim", "▾")}`;
+    }
+    const line = ` ${padToWidth(cardLine, cardWidth)}${SGR_RESET} ${railSegment}`;
+    return visibleWidth(line) > totalWidth ? truncateToWidth(line, totalWidth, "") : line;
+  });
+}
+
+export function renderBottomPreviewWithFisheye(params: {
+  layout: RailLayout;
+  overlayTopRow: number;
+  bottomAnchorRow: number;
+  cardWidth: number;
+  activeItemIndex: number;
+  undoItemIndex: number;
+  hasStreaming: boolean;
+  theme: Theme;
+}): string[] {
+  const {
+    layout,
+    overlayTopRow,
+    bottomAnchorRow,
+    cardWidth,
+    activeItemIndex,
+    undoItemIndex,
+    hasStreaming,
+    theme,
+  } = params;
+  const innerWidth = Math.max(12, cardWidth - 2);
+  const contentWidth = Math.max(8, innerWidth - 2);
+  const b = (s: string) => theme.fg("borderMuted", s);
+  const side = b("│");
+
+  const title = hasStreaming
+    ? ` ${theme.fg("accent", "▾ 正在生成回复")} `
+    : ` ${theme.fg("accent", "▾ 回到最新")} `;
+  const clippedTitle =
+    visibleWidth(title) > innerWidth - 2
+      ? truncateToWidth(title, Math.max(4, innerWidth - 2), "…")
+      : title;
+  const fillTop = Math.max(1, innerWidth - visibleWidth(clippedTitle) - 1);
+  const topLine = `${b("╭─")}${clippedTitle}${b("─".repeat(fillTop))}${b("╮")}`;
+
+  const bodyText = hasStreaming ? "点击跳到底部查看最新输出" : "点击跳到底部并恢复自动跟随";
+  const bodyLine = `${side} ${padToWidth(theme.fg("muted", bodyText), contentWidth)}${SGR_RESET} ${side}`;
+  const bottomLine = `${b(`╰${"─".repeat(innerWidth)}╯`)}`;
+
+  const cardLines = [topLine, bodyLine, bottomLine];
+  const totalWidth = 1 + cardWidth + 1 + 3;
+
+  return cardLines.map((cardLine, offset) => {
+    const screenRow = overlayTopRow + offset;
+    let railSegment = "   ";
+    if (screenRow === bottomAnchorRow) {
+      railSegment = theme.fg("accent", "━━▾");
+    } else {
+      const slot = layout.rowToSlot.get(screenRow);
+      if (slot) {
+        if (slot.itemIndex === activeItemIndex) {
+          railSegment = `  ${theme.fg(slot.item.kind === "turn" && slot.item.isError ? "error" : "accent", "━")}`;
+        } else if (slot.itemIndex === undoItemIndex) {
+          railSegment = `  ${theme.fg("warning", "◂")}`;
+        } else if (slot.item.kind === "compaction") {
+          railSegment = `  ${theme.fg("dim", "┄")}`;
+        } else {
+          railSegment = `  ${theme.fg(slot.item.isError ? "error" : "dim", "─")}`;
+        }
       }
     }
     const line = ` ${padToWidth(cardLine, cardWidth)}${SGR_RESET} ${railSegment}`;
@@ -724,6 +841,8 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
 
     let hoveredSlot: RailSlot | undefined;
     let pendingHoverSlot: RailSlot | undefined;
+    let hoveredBottom = false;
+    let pendingHoverBottom = false;
     let hoverOpenTimer: ReturnType<typeof setTimeout> | undefined;
     let hoverHideTimer: ReturnType<typeof setTimeout> | undefined;
     let previewTopRow = 0;
@@ -731,8 +850,19 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
     let dragging = false;
     let didDrag = false;
     let pressedUndo = false;
+    let pressedBottom = false;
     let pressJumped = false;
     let gestureOrigin: ScrollOrigin | undefined;
+
+    let lastWheelAt = 0;
+    let wheelTargetIdx: number | undefined;
+    let lastWheelScrollTop: number | undefined;
+
+    const resetWheelBurst = () => {
+      lastWheelAt = 0;
+      wheelTargetIdx = undefined;
+      lastWheelScrollTop = undefined;
+    };
 
     const clearHoverTimers = () => {
       if (hoverOpenTimer) {
@@ -754,8 +884,11 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
     const dismissPreview = () => {
       clearHoverTimers();
       pendingHoverSlot = undefined;
-      if (!hoveredSlot) return;
+      pendingHoverBottom = false;
+      resetWheelBurst();
+      if (!hoveredSlot && !hoveredBottom) return;
       hoveredSlot = undefined;
+      hoveredBottom = false;
       previewHandle?.setHidden(true);
       requestRedraw();
     };
@@ -835,6 +968,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
 
     const toggleUndo = (scrollView: ScrollViewLike) => {
       if (!undoOrigin) return;
+      resetWheelBurst();
       const index = getFreshIndex(scrollView);
       const currentOrigin: ScrollOrigin = {
         scrollTop: scrollView.scrollTop,
@@ -862,21 +996,38 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       col: 0,
       maxHeight: 9,
       visible(termWidth, termHeight) {
-        if (!hoveredSlot) return false;
+        if (!hoveredSlot && !hoveredBottom) return false;
         const scrollView = canShowRail(termWidth, termHeight);
         if (!scrollView) {
           hoveredSlot = undefined;
+          hoveredBottom = false;
           return false;
         }
         const { index } = refreshLayout(scrollView);
+        const cardW = cardWidthFor(termWidth);
+        const totalW = 1 + cardW + 1 + 3;
+
+        if (hoveredBottom) {
+          const bottomRow = getBottomAnchorRow(scrollView.viewportHeight);
+          if (bottomRow < 0) {
+            hoveredBottom = false;
+            return false;
+          }
+          const cardHeight = Math.min(3, scrollView.viewportHeight);
+          previewTopRow = Math.max(0, scrollView.viewportHeight - cardHeight);
+          previewOptions.width = totalW;
+          previewOptions.col = Math.max(0, termWidth - totalW);
+          previewOptions.row = previewTopRow;
+          previewOptions.maxHeight = cardHeight;
+          return index.turnCount >= MIN_TURNS_TO_SHOW;
+        }
+
         const latestSlot = lastLayout.slots.find((s) => s.itemIndex === hoveredSlot?.itemIndex);
         if (!latestSlot) {
           hoveredSlot = undefined;
           return false;
         }
         hoveredSlot = latestSlot;
-        const cardW = cardWidthFor(termWidth);
-        const totalW = 1 + cardW + 1 + 3;
         const item = index.items[latestSlot.itemIndex];
         const actualHeight =
           item && themeRef
@@ -904,13 +1055,28 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       if (previewHandle || !tuiRef || disposed) return;
       const previewComponent: Component = {
         render(width) {
-          if (!hoveredSlot || !tuiRef || !themeRef) return [];
+          if ((!hoveredSlot && !hoveredBottom) || !tuiRef || !themeRef) return [];
           const scrollView = tuiRef.getPrimaryScrollView();
           if (!scrollView) return [];
           const { index, undoIdx } = refreshLayout(scrollView);
+          const cardW = Math.max(20, width - 5);
+          const bottomRow = getBottomAnchorRow(scrollView.viewportHeight);
+          const streaming = hasStreamingTurn(index.items);
+          if (hoveredBottom && bottomRow >= 0) {
+            return renderBottomPreviewWithFisheye({
+              layout: lastLayout,
+              overlayTopRow: previewTopRow,
+              bottomAnchorRow: bottomRow,
+              cardWidth: cardW,
+              activeItemIndex: lastActiveIndex,
+              undoItemIndex: undoIdx,
+              hasStreaming: streaming,
+              theme: themeRef,
+            });
+          }
+          if (!hoveredSlot) return [];
           const item = index.items[hoveredSlot.itemIndex];
           if (!item) return [];
-          const cardW = Math.max(20, width - 5);
           return renderPreviewWithFisheye({
             item,
             totalTurns: index.turnCount,
@@ -921,6 +1087,8 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
             activeItemIndex: lastActiveIndex,
             undoItemIndex: undoIdx,
             theme: themeRef,
+            bottomAnchorRow: bottomRow,
+            hasStreaming: streaming,
           });
         },
         handleMouse(event) {
@@ -933,9 +1101,9 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       previewHandle = tuiRef.showOverlay(previewComponent, previewOptions);
     };
 
-    const showPreviewForSlot = (slot: RailSlot, immediate: boolean) => {
-      if (hoveredSlot && hoveredSlot.itemIndex === slot.itemIndex) {
-        hoveredSlot = slot;
+    const showBottomPreview = (immediate: boolean) => {
+      pendingHoverSlot = undefined;
+      if (hoveredBottom) {
         scheduleIdleHide();
         return;
       }
@@ -944,6 +1112,44 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           clearTimeout(hoverOpenTimer);
           hoverOpenTimer = undefined;
         }
+        hoveredSlot = undefined;
+        hoveredBottom = true;
+        pendingHoverBottom = false;
+        ensurePreviewOverlay();
+        previewHandle?.setHidden(false);
+        scheduleIdleHide();
+        requestRedraw();
+        return;
+      }
+      pendingHoverBottom = true;
+      if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
+      hoverOpenTimer = setTimeout(() => {
+        hoverOpenTimer = undefined;
+        if (!pendingHoverBottom || disposed) return;
+        hoveredSlot = undefined;
+        hoveredBottom = true;
+        pendingHoverBottom = false;
+        ensurePreviewOverlay();
+        previewHandle?.setHidden(false);
+        scheduleIdleHide();
+        requestRedraw();
+      }, HOVER_OPEN_DELAY_MS);
+      hoverOpenTimer.unref?.();
+    };
+
+    const showPreviewForSlot = (slot: RailSlot, immediate: boolean) => {
+      pendingHoverBottom = false;
+      if (!hoveredBottom && hoveredSlot && hoveredSlot.itemIndex === slot.itemIndex) {
+        hoveredSlot = slot;
+        scheduleIdleHide();
+        return;
+      }
+      if (hoveredSlot || hoveredBottom || immediate) {
+        if (hoverOpenTimer) {
+          clearTimeout(hoverOpenTimer);
+          hoverOpenTimer = undefined;
+        }
+        hoveredBottom = false;
         hoveredSlot = slot;
         ensurePreviewOverlay();
         previewHandle?.setHidden(false);
@@ -956,6 +1162,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       hoverOpenTimer = setTimeout(() => {
         hoverOpenTimer = undefined;
         if (!pendingHoverSlot || disposed) return;
+        hoveredBottom = false;
         hoveredSlot = pendingHoverSlot;
         pendingHoverSlot = undefined;
         ensurePreviewOverlay();
@@ -975,41 +1182,71 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
 
       // Determine which slot the pointer refers to:
       // - On the rail or the right 3-col fisheye zone of the preview overlay, track by screenY.
-      // - Over the card body itself, keep the currently previewed slot stable so clicking the card jumps to it.
+      // - Over the card body itself, keep the currently previewed target stable so clicking jumps to it.
       const inCardBody = fromPreview && event.x < event.width - 3;
+      const bottomRow = getBottomAnchorRow(scrollView.viewportHeight);
+      const onBottomAnchor =
+        bottomRow >= 0 &&
+        ((fromPreview && hoveredBottom && inCardBody) || (!inCardBody && event.screenY === bottomRow));
+
       const targetSlot = inCardBody
         ? hoveredSlot ?? findNearestSlot(lastLayout, event.screenY)
         : findNearestSlot(lastLayout, event.screenY);
-      if (!targetSlot) return undefined;
+      if (!targetSlot && !onBottomAnchor) return undefined;
 
       if (event.type === "move") {
-        if (inCardBody) {
+        if (onBottomAnchor) {
+          if (inCardBody) scheduleIdleHide();
+          else showBottomPreview(false);
+        } else if (inCardBody) {
           scheduleIdleHide();
-        } else {
+        } else if (targetSlot) {
           showPreviewForSlot(targetSlot, false);
         }
         return { handled: true, focus: false, render: false };
       }
 
       if (event.type === "wheel") {
+        if (!targetSlot) return undefined;
+        const now = Date.now();
+        const inBurst =
+          wheelTargetIdx !== undefined &&
+          now - lastWheelAt <= WHEEL_BURST_MS &&
+          (lastWheelScrollTop === undefined || scrollView.scrollTop === lastWheelScrollTop);
+        const baseIdx = inBurst
+          ? Math.min(wheelTargetIdx!, index.items.length - 1)
+          : findActiveItemIndex(index.items, scrollView.scrollTop, scrollView.viewportHeight);
         const delta = (event.wheelDelta ?? 0) < 0 ? -1 : 1;
-        const currentIdx = findActiveItemIndex(index.items, scrollView.scrollTop, scrollView.viewportHeight);
-        const nextIdx = Math.max(0, Math.min(index.items.length - 1, currentIdx + delta));
+        const rawNext = baseIdx + delta;
+
+        if (rawNext >= index.items.length) {
+          dismissPreview();
+          scrollView.scrollToEnd();
+          requestRedraw();
+          return { handled: true, focus: false, render: true };
+        }
+
+        const nextIdx = Math.max(0, rawNext);
         const nextSlot =
           lastLayout.slots.find((s) => s.itemIndex === nextIdx) ?? {
             row: targetSlot.row,
             itemIndex: nextIdx,
             item: index.items[nextIdx]!,
           };
-        jumpToSlot(scrollView, nextSlot, true);
+        jumpToSlot(scrollView, nextSlot, !inBurst);
+        wheelTargetIdx = nextIdx;
+        lastWheelAt = now;
+        lastWheelScrollTop = scrollView.scrollTop;
         showPreviewForSlot(nextSlot, true);
         return { handled: true, focus: false, render: true };
       }
 
       if (event.type === "press" && event.button === "left") {
+        resetWheelBurst();
         didDrag = false;
         pressJumped = false;
-        pressedUndo = targetSlot.itemIndex === undoIdx && undoIdx !== lastActiveIndex;
+        pressedBottom = onBottomAnchor;
+        pressedUndo = !onBottomAnchor && Boolean(targetSlot) && targetSlot!.itemIndex === undoIdx && undoIdx !== lastActiveIndex;
         gestureOrigin = {
           scrollTop: scrollView.scrollTop,
           wasFollowingEnd: scrollView.isFollowingEnd,
@@ -1020,7 +1257,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           clearTimeout(hoverHideTimer);
           hoverHideTimer = undefined;
         }
-        if (!pressedUndo) {
+        if (!pressedUndo && !pressedBottom && targetSlot) {
           jumpToSlot(scrollView, targetSlot, false);
           pressJumped = true;
           showPreviewForSlot(targetSlot, true);
@@ -1031,6 +1268,10 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       if (event.type === "drag" && dragging) {
         didDrag = true;
         pressedUndo = false;
+        if (pressedBottom && bottomRow >= 0 && event.screenY === bottomRow) {
+          return { handled: true, capture: true, focus: false, render: false };
+        }
+        pressedBottom = false;
         const dragSlot = findNearestSlot(lastLayout, event.screenY);
         if (dragSlot) {
           jumpToSlot(scrollView, dragSlot, false);
@@ -1054,13 +1295,22 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       }
 
       if (event.type === "click" && event.button === "left") {
+        if (pressedBottom && !didDrag) {
+          pressedBottom = false;
+          undoOrigin = undefined;
+          dismissPreview();
+          scrollView.scrollToEnd();
+          requestRedraw();
+          return { handled: true, focus: false, render: true };
+        }
+        pressedBottom = false;
         if (pressedUndo && !didDrag) {
           pressedUndo = false;
           toggleUndo(scrollView);
           return { handled: true, focus: false, render: true };
         }
         pressedUndo = false;
-        if (!pressJumped) {
+        if (!pressJumped && targetSlot) {
           jumpToSlot(scrollView, targetSlot, true);
           showPreviewForSlot(targetSlot, true);
         }
@@ -1080,8 +1330,9 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       visible(termWidth, termHeight) {
         const scrollView = canShowRail(termWidth, termHeight);
         if (!scrollView) {
-          if (hoveredSlot) {
+          if (hoveredSlot || hoveredBottom) {
             hoveredSlot = undefined;
+            hoveredBottom = false;
             previewHandle?.setHidden(true);
           }
           return false;
@@ -1097,6 +1348,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       if (disposed) return;
       disposed = true;
       clearHoverTimers();
+      resetWheelBurst();
       restoreMouseLeaveObserver?.();
       restoreMouseLeaveObserver = undefined;
       hasExactLeaveObserver = false;
@@ -1109,6 +1361,8 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
       cachedIndex = undefined;
       hoveredSlot = undefined;
       pendingHoverSlot = undefined;
+      hoveredBottom = false;
+      pendingHoverBottom = false;
       undoOrigin = undefined;
       tuiRef = undefined;
       themeRef = undefined;
@@ -1138,7 +1392,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
               event: TuiMouseEvent,
             ) {
               const res = prevDispatch.call(this, event);
-              if (!disposed && !dragging && !res?.hit && (hoveredSlot || pendingHoverSlot)) {
+              if (!disposed && !dragging && !res?.hit && (hoveredSlot || pendingHoverSlot || hoveredBottom || pendingHoverBottom)) {
                 dismissPreview();
               }
               return res;
@@ -1151,7 +1405,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           }
           if (typeof tui.addInputListener === "function") {
             unsubInput = tui.addInputListener((data) => {
-              if (hoveredSlot && !isMouseSequence(data)) {
+              if ((hoveredSlot || hoveredBottom) && !isMouseSequence(data)) {
                 dismissPreview();
               }
               return undefined;
@@ -1163,7 +1417,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
               if (disposed || !tuiRef || !themeRef) return [];
               const scrollView = tuiRef.getPrimaryScrollView();
               if (!scrollView) return [];
-              const { undoIdx } = refreshLayout(scrollView);
+              const { index, undoIdx } = refreshLayout(scrollView);
               return renderRailLines(
                 lastLayout,
                 scrollView.viewportHeight,
@@ -1171,6 +1425,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
                 undoIdx,
                 scrollView.scrollTop,
                 themeRef,
+                hasStreamingTurn(index.items),
               );
             },
             handleMouse(event) {

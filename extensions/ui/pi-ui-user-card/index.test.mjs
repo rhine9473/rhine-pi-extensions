@@ -107,7 +107,7 @@ test("preserves pi-ui-input-fold transformer and only activates in TUI mode", as
   const foldedComp = new UserMessageComponent(bigPaste, getMarkdownTheme(), 1, [transformUserMarkdown], undefined, ts);
   const plain = foldedComp.render(100).map(stripOscAndAnsi).join("\n");
   assert.match(plain, /^ ╭─ ❯ 你 ─+ 21:14 ─╮/m);
-  assert.match(plain, /folded \d+ lines/);
+  assert.match(plain, /已折叠 \d+ 行/);
 
   uninstallUserCard();
 

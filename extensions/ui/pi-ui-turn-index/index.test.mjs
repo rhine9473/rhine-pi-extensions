@@ -29,6 +29,9 @@ const { AssistantMessageComponent } = await import(
 const { CompactionSummaryMessageComponent } = await import(
   pathToFileURL(path.join(hostRoot, "dist/modes/interactive/components/compaction-summary-message.js")).href
 );
+const { CustomEntryComponent } = await import(
+  pathToFileURL(path.join(hostRoot, "dist/modes/interactive/components/custom-entry.js")).href
+);
 const { createInteractiveTuiReference } = await import(
   pathToFileURL(path.join(hostRoot, "dist/modes/interactive/tui-renderer.js")).href
 );
@@ -49,7 +52,9 @@ const {
   default: piUiTurnIndexExtension,
   extractIndexFromScrollView,
   findActiveItemIndex,
+  getBottomAnchorRow,
   layoutRailSlots,
+  renderBottomPreviewWithFisheye,
   renderPreviewWithFisheye,
   renderRailLines,
 } = await jiti.import(path.join(here, "index.ts"));
@@ -114,7 +119,7 @@ function buildRealChatScrollView(width = 100, viewportHeight = 16) {
   );
   chat.addChild(new Spacer(2));
 
-  // Turn 2: tool-only assistant turn + standalone `!` command output between turns
+  // Turn 2: tool-only assistant turn + standalone `!` command output + turn-time divider
   chat.addChild(new UserMessageComponent("帮我跑下测试看看", mdTheme, 1, [], "u2", t0 + 200_000));
   chat.addChild(
     new AssistantMessageComponent(
@@ -124,6 +129,13 @@ function buildRealChatScrollView(width = 100, viewportHeight = 16) {
     ),
   );
   chat.addChild(new Text("$ git status\nclean\nline3\nline4", 1, 0));
+  chat.addChild(
+    new CustomEntryComponent(
+      { type: "custom", id: "tt-2", parentId: "u2", timestamp: new Date(t0 + 271_000).toISOString(), customType: "turn-time", data: { ms: 71_000, outcome: "completed" } },
+      () => new Text("── ✓ 耗时 1m11s ──", 0, 0),
+      1,
+    ),
+  );
   chat.addChild(new Spacer(2));
 
   // Turn 3: error turn
@@ -188,6 +200,8 @@ test("extracts exact screen row offsets from real Pi ScrollView component tree (
 
   const turn2 = extracted.items[2];
   assert.equal(turn2.kind, "turn");
+  assert.equal(turn2.toolCount, 2);
+  assert.equal(turn2.durationMs, 71_000, "prefers turn-time CustomEntryComponent duration over timestamp diff");
   assert.match(turn2.replySummary, /2 次工具调用：read, bash/);
 
   const turn3 = extracted.items[3];
@@ -231,6 +245,47 @@ test("layouts sparse, dense, and bucketed rails and renders translucent CJK prev
   assert.equal(stripVTControlCharacters(railLines[sparse.slots[0].row]), "┄");
   assert.equal(stripVTControlCharacters(railLines[sparse.slots[1].row]), "━");
   assert.equal(stripVTControlCharacters(railLines[sparse.slots[3].row]), "◂");
+  assert.equal(getBottomAnchorRow(20), 19);
+  assert.equal(getBottomAnchorRow(9), -1);
+  assert.equal(stripVTControlCharacters(railLines[19]), "▾");
+  const streamingRail = renderRailLines(sparse, 20, 1, 3, 0, theme, true);
+  assert.equal(stripVTControlCharacters(streamingRail[19]), "▾");
+  assert.notEqual(streamingRail[19], railLines[19], "streaming highlights bottom ▾ in accent vs dim");
+
+  // Preview card for turn with tools displays both toolCount and aligned turn-time duration
+  const turn2Preview = renderPreviewWithFisheye({
+    item: sparse.slots[2].item,
+    totalTurns: turnCount,
+    hoveredSlot: sparse.slots[2],
+    layout: sparse,
+    overlayTopRow: Math.max(0, sparse.slots[2].row - 2),
+    cardWidth: 48,
+    activeItemIndex: 4,
+    undoItemIndex: 3,
+    theme,
+    bottomAnchorRow: 19,
+  })
+    .map(stripVTControlCharacters)
+    .join("\n");
+  assert.match(turn2Preview, /2 工具 · 1m11s/);
+
+  // Bottom ▾ preview card renders cleanly with ━━▾ accent glyph
+  const bottomCard = renderBottomPreviewWithFisheye({
+    layout: sparse,
+    overlayTopRow: 17,
+    bottomAnchorRow: 19,
+    cardWidth: 48,
+    activeItemIndex: 4,
+    undoItemIndex: 3,
+    hasStreaming: true,
+    theme,
+  });
+  assert.equal(bottomCard.length, 3);
+  for (const line of bottomCard) {
+    assert.doesNotMatch(line, /\x1b\[(?:48;|4[0-7]m)/);
+    assert.equal(visibleWidth(line), 1 + 48 + 1 + 3);
+  }
+  assert.match(bottomCard.map(stripVTControlCharacters).join("\n"), /▾ 正在生成回复[\s\S]*━━▾/);
 
   // Render translucent preview card + 3-col fisheye wave
   const hovered = sparse.slots[1];
@@ -261,7 +316,7 @@ test("layouts sparse, dense, and bucketed rails and renders translucent CJK prev
 });
 
 test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag/wheel/undo/key-dismiss without stealing focus", async () => {
-  const { scrollView } = buildRealChatScrollView(100, 16);
+  const { scrollView, allLines } = buildRealChatScrollView(100, 16);
   const overlays = [];
   const inputListeners = [];
   let overlayFocused = false;
@@ -487,24 +542,100 @@ test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag
   });
   assert.equal(scrollView.scrollTop, startScrollTop, "clicking undo tick restores exact previous scrollTop");
 
-  // Wheel up on rail steps 1 turn upward
-  const wheelRes = rail.component.handleMouse({
-    type: "wheel",
-    button: "none",
-    x: 0,
-    y: 4,
-    screenX: 99,
-    screenY: 4,
-    width: 1,
-    height: 16,
-    wheelDelta: -1,
-    shift: false,
-    alt: false,
-    ctrl: false,
-  });
-  assert.equal(wheelRes?.handled, true);
-  assert.equal(wheelRes?.focus, false);
-  assert.ok(scrollView.scrollTop < startScrollTop);
+  // Multi-tick wheel burst upward preserves original undoOrigin instead of overwriting on every tick!
+  const beforeWheelScrollTop = scrollView.scrollTop;
+  const beforeWheelActive = findActiveItemIndex(extracted.items, beforeWheelScrollTop, scrollView.viewportHeight);
+  const wheelUp = () =>
+    rail.component.handleMouse({
+      type: "wheel",
+      button: "none",
+      x: 0,
+      y: 4,
+      screenX: 99,
+      screenY: 4,
+      width: 1,
+      height: 16,
+      wheelDelta: -1,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  const w1 = wheelUp();
+  const afterOneWheelTop = scrollView.scrollTop;
+  const w2 = wheelUp();
+  assert.equal(w1?.handled, true);
+  assert.equal(w2?.handled, true);
+  assert.ok(scrollView.scrollTop < afterOneWheelTop, "second wheel tick steps further up");
+
+  // Clicking undo (`◂`) returns to pre-burst scrollTop, not the intermediate tick!
+  const layoutAfterBurst = layoutRailSlots(
+    extracted.items,
+    scrollView.viewportHeight,
+    findActiveItemIndex(extracted.items, scrollView.scrollTop, scrollView.viewportHeight),
+    beforeWheelActive,
+  );
+  const burstOriginSlot = layoutAfterBurst.slots.find((s) => s.itemIndex === beforeWheelActive);
+  assert.ok(burstOriginSlot);
+  for (const type of ["press", "release", "click"]) {
+    rail.component.handleMouse({
+      type,
+      button: "left",
+      x: 0,
+      y: burstOriginSlot.row,
+      screenX: 99,
+      screenY: burstOriginSlot.row,
+      width: 1,
+      height: 16,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  }
+  assert.equal(scrollView.scrollTop, beforeWheelScrollTop, "wheel burst preserves original pre-burst undo origin");
+
+  // Wheeling down near the bottom never gets stuck on clamped scrollTop and reaches scrollToEnd()
+  const maxScrollTop = Math.max(0, allLines.length - scrollView.viewportHeight);
+  scrollView.scrollTo(maxScrollTop, { disableFollow: true });
+  assert.equal(scrollView.isFollowingEnd, false);
+  for (let i = 0; i < 4 && !scrollView.isFollowingEnd; i++) {
+    rail.component.handleMouse({
+      type: "wheel",
+      button: "none",
+      x: 0,
+      y: 4,
+      screenX: 99,
+      screenY: 4,
+      width: 1,
+      height: 16,
+      wheelDelta: 1,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  }
+  assert.equal(scrollView.isFollowingEnd, true, "wheeling down past last turn exits clamp and re-enters follow mode");
+
+  // Clicking the bottom ▾ anchor jumps straight to bottom (scrollToEnd)
+  scrollView.scrollTo(0, { disableFollow: true });
+  assert.equal(scrollView.isFollowingEnd, false);
+  const bottomRow = getBottomAnchorRow(scrollView.viewportHeight);
+  assert.equal(bottomRow, 15);
+  for (const type of ["press", "release", "click"]) {
+    rail.component.handleMouse({
+      type,
+      button: "left",
+      x: 0,
+      y: bottomRow,
+      screenX: 99,
+      screenY: bottomRow,
+      width: 1,
+      height: 16,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  }
+  assert.equal(scrollView.isFollowingEnd, true, "clicking bottom ▾ jumps straight to latest output");
 
   // Shutdown cleans up all overlays, listeners, and restores dispatchMouseToOverlay on real Proxy target
   for (const fn of listeners.get("session_shutdown") ?? []) await fn({}, fakeCtx);

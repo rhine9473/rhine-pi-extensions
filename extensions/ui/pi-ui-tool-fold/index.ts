@@ -504,26 +504,26 @@ function renderExpandedCard(
   } else if (status === "queued") {
     borderToken = "borderMuted";
     titleText = `${theme.fg("dim", "◌")} ${theme.fg("toolTitle", theme.bold(toolName))}`;
-    metaParts.push("queued");
+    metaParts.push("排队中");
   } else if (status === "error") {
     borderToken = "error";
     titleText = `${theme.fg("error", "✕")} ${theme.fg("error", theme.bold(toolName))}`;
     if (member?.resultMeta) metaParts.push(member.resultMeta);
     if (member && member.imageCount > 0) {
-      metaParts.push(`${member.imageCount} image${member.imageCount > 1 ? "s" : ""}`);
+      metaParts.push(`${member.imageCount} 张图片`);
     }
     if (elapsedStr) metaParts.push(elapsedStr);
   } else if (status === "aborted") {
     borderToken = "borderMuted";
     titleText = `${theme.fg("muted", "■")} ${theme.fg("toolTitle", theme.bold(toolName))}`;
-    metaParts.push("aborted");
+    metaParts.push("已中止");
     if (elapsedStr) metaParts.push(elapsedStr);
   } else {
     borderToken = "border";
     titleText = `${theme.fg("success", "✓")} ${theme.fg("toolTitle", theme.bold(toolName))}`;
     if (member?.resultMeta) metaParts.push(member.resultMeta);
     if (member && member.imageCount > 0) {
-      metaParts.push(`${member.imageCount} image${member.imageCount > 1 ? "s" : ""}`);
+      metaParts.push(`${member.imageCount} 张图片`);
     }
     if (elapsedStr) metaParts.push(elapsedStr);
   }
@@ -634,7 +634,7 @@ function renderSummaryBox(
       const tgt = formatSingleTarget(active);
       if (tgt) bodyLines.push(` ${theme.fg("text", tgt)}`);
     } else {
-      titleText = `${theme.fg("warning", frame)} ${theme.fg("toolTitle", theme.bold(`${running.length} running`))}`;
+      titleText = `${theme.fg("warning", frame)} ${theme.fg("toolTitle", theme.bold(`${running.length} 个运行中`))}`;
       bodyLines.push(` ${summarizeToolsWithTargets(items, theme)}`);
     }
     if (items.length > 1) {
@@ -651,7 +651,7 @@ function renderSummaryBox(
       const tgt = formatSingleTarget(only);
       if (tgt) bodyLines.push(` ${theme.fg("text", tgt)}`);
     } else {
-      titleText = `${theme.fg("dim", "◌")} ${theme.fg("muted", `${items.length} calls`)}`;
+      titleText = `${theme.fg("dim", "◌")} ${theme.fg("muted", `${items.length} 次调用`)}`;
       bodyLines.push(` ${summarizeToolsWithTargets(items, theme)}`);
     }
   } else if (errors.length > 0) {
@@ -663,15 +663,15 @@ function renderSummaryBox(
       if (tgt) bodyLines.push(` ${theme.fg("text", tgt)}`);
       if (firstErr.resultMeta) rightMetaParts.push(firstErr.resultMeta);
     } else {
-      titleText = `${theme.fg("error", "✕")} ${theme.fg("text", `${items.length} calls`)} ${theme.fg("error", `· ${errors.length} failed`)}`;
+      titleText = `${theme.fg("error", "✕")} ${theme.fg("text", `${items.length} 次调用`)} ${theme.fg("error", `· ${errors.length} 失败`)}`;
       bodyLines.push(` ${summarizeToolsWithTargets(items, theme)}`);
     }
-    const errMsg = firstErr.errorLine ? `${firstErr.name}: ${firstErr.errorLine}` : `${firstErr.name} failed`;
+    const errMsg = firstErr.errorLine ? `${firstErr.name}: ${firstErr.errorLine}` : `${firstErr.name} 执行失败`;
     const expandHint = keyHint ? keyHint("app.tools.expand", "展开") : "";
     bodyLines.push(
       ` ${theme.fg("error", clipText(errMsg, Math.max(24, targetMax - 14)))}${expandHint ? `${sep}${expandHint}` : ""}`,
     );
-    if (totalImages > 0) rightMetaParts.push(`${totalImages} image${totalImages > 1 ? "s" : ""}`);
+    if (totalImages > 0) rightMetaParts.push(`${totalImages} 张图片`);
     if (elapsedStr) rightMetaParts.push(elapsedStr);
   } else if (aborted.length > 0) {
     borderToken = "borderMuted";
@@ -681,10 +681,10 @@ function renderSummaryBox(
       const tgt = formatSingleTarget(only);
       if (tgt) bodyLines.push(` ${theme.fg("text", tgt)}`);
     } else {
-      titleText = `${theme.fg("muted", "■")} ${theme.fg("text", `${items.length} calls`)}`;
+      titleText = `${theme.fg("muted", "■")} ${theme.fg("text", `${items.length} 次调用`)}`;
       bodyLines.push(` ${summarizeToolsWithTargets(items, theme)}`);
     }
-    rightMetaParts.push("aborted");
+    rightMetaParts.push("已中止");
     if (elapsedStr) rightMetaParts.push(elapsedStr);
   } else {
     borderToken = "border";
@@ -695,10 +695,10 @@ function renderSummaryBox(
       if (tgt) bodyLines.push(` ${theme.fg("text", tgt)}`);
       if (only.resultMeta) rightMetaParts.push(only.resultMeta);
     } else {
-      titleText = `${theme.fg("success", "✓")} ${theme.fg("text", `${items.length} calls`)}`;
+      titleText = `${theme.fg("success", "✓")} ${theme.fg("text", `${items.length} 次调用`)}`;
       bodyLines.push(` ${summarizeToolsWithTargets(items, theme)}`);
     }
-    if (totalImages > 0) rightMetaParts.push(`${totalImages} image${totalImages > 1 ? "s" : ""}`);
+    if (totalImages > 0) rightMetaParts.push(`${totalImages} 张图片`);
     if (elapsedStr) rightMetaParts.push(elapsedStr);
   }
 
@@ -752,7 +752,7 @@ function createFallbackResultComponent(
   const remaining = lines.length - visible.length;
   let text = visible.map((line) => theme.fg("toolOutput", line)).join("\n");
   if (remaining > 0) {
-    text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+    text += `${theme.fg("muted", `\n…（还有 ${remaining} 行，`)} ${keyHint("app.tools.expand", "展开")}${theme.fg("muted", "）")}`;
   }
   return new Text(text, 0, 0);
 }

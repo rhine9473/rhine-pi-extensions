@@ -204,10 +204,7 @@ export function foldUserMessage(markdown: string): string {
     // the message in full instead.
     return markdown;
   }
-  const noun = foldedLines === 1 ? "line" : "lines";
-  preview.push(
-    `… folded ${foldedLines} ${noun} · full content was sent to the model`,
-  );
+  preview.push(`… 已折叠 ${foldedLines} 行 · 模型已收到全文`);
   return preview.join("\n");
 }
 
