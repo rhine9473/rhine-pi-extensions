@@ -11,6 +11,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
+  isKeyRelease,
   Key,
   matchesKey,
   type OverlayHandle,
@@ -107,9 +108,17 @@ export interface ScrollViewLike {
 interface ViewportTuiLike extends TUI {
   getPrimaryScrollView(): ScrollViewLike;
   isOverlayFocused(): boolean;
+  getFocusedComponent?(): unknown;
   requestViewRender?(): void;
-  addInputListener?(listener: (data: string) => undefined): () => void;
+  addInputListener?(listener: (data: string) => { consume?: boolean; data?: string } | undefined): () => void;
   dispatchMouseToOverlay?(event: TuiMouseEvent): { hit: boolean; result?: unknown };
+}
+
+function isMainChatFocused(tui: ViewportTuiLike): boolean {
+  if (tui.isOverlayFocused?.()) return false;
+  if (typeof tui.getFocusedComponent !== "function") return true;
+  const focused = tui.getFocusedComponent() as { getText?: unknown } | null | undefined;
+  return focused == null || typeof focused.getText === "function";
 }
 
 export function isViewportTui(tui: unknown): tui is ViewportTuiLike {
@@ -1476,12 +1485,15 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
           }
           if (typeof tui.addInputListener === "function") {
             unsubInput = tui.addInputListener((data) => {
-              if (
-                (hoveredSlot || hoveredBottom) &&
-                !isMouseSequence(data) &&
-                !matchesKey(data, Key.alt("up")) &&
-                !matchesKey(data, Key.alt("down"))
-              ) {
+              const isStepUp = matchesKey(data, Key.alt("up")) || matchesKey(data, Key.alt("pageUp"));
+              const isStepDown = matchesKey(data, Key.alt("down")) || matchesKey(data, Key.alt("pageDown"));
+              if ((isStepUp || isStepDown) && isMainChatFocused(tui)) {
+                if (!isKeyRelease(data)) {
+                  stepActiveTurn?.(isStepUp ? -1 : 1);
+                }
+                return { consume: true };
+              }
+              if ((hoveredSlot || hoveredBottom) && !isMouseSequence(data)) {
                 dismissPreview();
               }
               return undefined;
@@ -1525,21 +1537,6 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
         disposeAll();
       });
   };
-
-  if (typeof pi.registerShortcut === "function") {
-    pi.registerShortcut(Key.alt("up"), {
-      description: "跳转到上一轮对话",
-      handler: () => {
-        stepActiveTurn?.(-1);
-      },
-    });
-    pi.registerShortcut(Key.alt("down"), {
-      description: "跳转到下一轮对话",
-      handler: () => {
-        stepActiveTurn?.(1);
-      },
-    });
-  }
 
   pi.on("session_start", (_event, ctx) => {
     mount(ctx);

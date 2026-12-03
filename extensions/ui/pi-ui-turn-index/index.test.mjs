@@ -326,10 +326,12 @@ test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag
   const overlays = [];
   const inputListeners = [];
   let overlayFocused = false;
+  let focusedComponent = { getText: () => "" };
 
   const rawTui = {
     getPrimaryScrollView: () => scrollView,
     isOverlayFocused: () => overlayFocused,
+    getFocusedComponent: () => focusedComponent,
     requestRender() {},
     requestViewRender() {},
     dispatchMouseToOverlay(event) {
@@ -647,17 +649,31 @@ test("mounts on fullscreen TUI only, shows when scrolled up, supports click/drag
   }
   assert.equal(scrollView.isFollowingEnd, true, "clicking bottom ▾ jumps straight to latest output");
 
-  // Alt+Up from bottom (follow mode) jumps up to previous turn and shows preview without being dismissed by Alt+Up input
-  assert.ok(shortcuts.has("alt+up") && shortcuts.has("alt+down"));
-  shortcuts.get("alt+up")();
+  // Alt+Up from bottom (follow mode) jumps up to previous turn and shows preview via addInputListener (no shortcut conflict)
+  const sendKey = (seq) => {
+    let res;
+    for (const l of inputListeners) res = l(seq) ?? res;
+    return res;
+  };
+  assert.equal(shortcuts.size, 0, "does not register conflicting global shortcuts");
+  assert.deepEqual(sendKey("\x1b[1;3A"), { consume: true });
   assert.equal(scrollView.isFollowingEnd, false, "Alt+Up exits follow mode to previous turn");
   assert.equal(overlays[1]?.hidden, false, "Alt+Up shows turn preview card");
-  // Simulating Alt+Up raw key sequence through inputListener must NOT dismiss preview
-  for (const l of inputListeners) l("\x1b[1;3A");
-  assert.equal(overlays[1]?.hidden, false, "Alt+Up key sequence does not dismiss preview");
+  const topAfterOneUp = scrollView.scrollTop;
+  // Kitty key-release for Alt+Up must be consumed without double-stepping or dismissing preview
+  assert.deepEqual(sendKey("\x1b[1;3:3A"), { consume: true });
+  assert.equal(scrollView.scrollTop, topAfterOneUp);
+  assert.equal(overlays[1]?.hidden, false);
+
+  // When a built-in selector like /scoped-models (no getText) is focused, Alt+Up passes through untouched
+  const savedFocus = focusedComponent;
+  focusedComponent = { getSearchInput: () => ({}) };
+  assert.equal(sendKey("\x1b[1;3A"), undefined);
+  focusedComponent = savedFocus;
+
   // Stepping down with Alt+Down returns to follow mode
   for (let i = 0; i < 4 && !scrollView.isFollowingEnd; i++) {
-    shortcuts.get("alt+down")();
+    sendKey("\x1b[1;3B");
   }
   assert.equal(scrollView.isFollowingEnd, true, "Alt+Down steps back to bottom follow mode");
 

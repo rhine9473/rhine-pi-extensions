@@ -90,9 +90,37 @@ test("all declared Pi extensions in package.json load cleanly", async (t) => {
   const { loadExtensions } = await import(
     pathToFileURL(path.join(hostRoot, "dist/core/extensions/loader.js")).href
   );
+  const { DEFAULT_KEYBINDINGS, KeybindingsManager } = await import(
+    pathToFileURL(path.join(hostRoot, "dist/core/keybindings.js")).href
+  );
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const entryPaths = pkg.pi.extensions.map((entry) => path.resolve(repoRoot, entry));
   const res = await loadExtensions(entryPaths, repoRoot);
   assert.equal(res.errors.length, 0, `Extension load errors: ${JSON.stringify(res.errors)}`);
   assert.equal(res.extensions.length, entryPaths.length);
+
+  // Guard against [Extension issues] shortcut conflicts with built-in Pi keybindings or sibling extensions
+  const builtinKeys = new Map();
+  const resolvedBuiltins = new KeybindingsManager(DEFAULT_KEYBINDINGS).getResolvedBindings();
+  for (const [id, keys] of Object.entries(resolvedBuiltins)) {
+    for (const k of Array.isArray(keys) ? keys : [keys]) {
+      builtinKeys.set(String(k).toLowerCase(), id);
+    }
+  }
+  const seenExtShortcuts = new Map();
+  const conflicts = [];
+  for (const ext of res.extensions) {
+    for (const key of ext.shortcuts?.keys?.() ?? []) {
+      const normalized = String(key).toLowerCase();
+      if (builtinKeys.has(normalized)) {
+        conflicts.push(`${ext.path}: '${key}' conflicts with built-in '${builtinKeys.get(normalized)}'`);
+      }
+      if (seenExtShortcuts.has(normalized)) {
+        conflicts.push(`${ext.path}: '${key}' conflicts with '${seenExtShortcuts.get(normalized)}'`);
+      } else {
+        seenExtShortcuts.set(normalized, ext.path);
+      }
+    }
+  }
+  assert.deepEqual(conflicts, [], `Extension shortcut conflicts:\n${conflicts.join("\n")}`);
 });
