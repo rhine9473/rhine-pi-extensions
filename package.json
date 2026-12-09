@@ -8,7 +8,7 @@
   ],
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs extensions/ui/*/*.test.mjs extensions/providers/*/*.test.mjs"
+    "test": "node --test tests/*.test.mjs extensions/ui/*/*.test.mjs extensions/tools/*/*.test.mjs extensions/providers/*/*.test.mjs"
   },
   "pi": {
     "extensions": [
@@ -25,6 +25,7 @@
       "./extensions/ui/pi-ui-image-paste",
       "./extensions/tools/pi-tool-subagents",
       "./extensions/tools/pi-tool-bash-timeout",
+      "./extensions/tools/pi-tool-agy-compact",
       "./extensions/providers/pi-provider-stravia/index.ts"
     ],
     "skills": [

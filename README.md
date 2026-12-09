@@ -53,6 +53,7 @@ pi update --extensions
 | :--- | :--- | :--- |
 | **`pi-tool-subagents`** | `/subagents` · `/btw` | 独立上下文子代理调度与后台并发执行，支持 `worktree` 隔离、进度监控与结果自动回传（附带 `subagents` skill） |
 | **`pi-tool-bash-timeout`** | 自动生效 | 为非交互式子任务的 Bash 命令增加 120 秒自动超时兜底，防止进程挂死 |
+| **`pi-tool-agy-compact`** | 自动生效 / `/agy-compact` | 仅对 `agy-cli/*` 模型在上下文达到 450k 时自动触发 Pi 原生压缩（支持 `/agy-compact 480k`、`on`/`off`/`now` 及 `PI_AGY_COMPACT_THRESHOLD`），抢在 `agy` 后端自动压缩之前收口 |
 
 ### 3. 模型通道 (`extensions/providers/pi-provider-*`)
 
