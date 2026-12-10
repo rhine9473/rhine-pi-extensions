@@ -1,6 +1,7 @@
-import { rmSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -34,6 +35,145 @@ const CLIPBOARD_PATH_IN_TEXT =
 const IMAGE_EXTENSIONS = new Set([".gif", ".jpg", ".jpeg", ".png", ".webp"]);
 const LEFT_INPUT = "\u001b[D";
 const RIGHT_INPUT = "\u001b[C";
+export const STALE_CLIPBOARD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function detectImageMimeType(bytes: Uint8Array): string | undefined {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return undefined;
+}
+
+/**
+ * Inline Pi clipboard image paths into native ImageContent attachments so
+ * vision-capable models see screenshots on the first turn without an extra
+ * read() tool roundtrip. Code spans, Markdown links, missing files, and
+ * unreadable/invalid images stay literal so nothing is silently lost.
+ */
+export function inlineClipboardImages(
+  text: string,
+  existingImages: readonly ImageContent[] = [],
+): { text: string; images: ImageContent[] } | undefined {
+  if (!/pi-clipboard-/i.test(text)) return undefined;
+
+  const skip = verbatimSpans(text);
+  const assigned = new Map<string, string>();
+  const addedImages: ImageContent[] = [];
+  let next = existingImages.length + 1;
+
+  const transformed = text.replace(
+    CLIPBOARD_PATH_IN_TEXT,
+    (match, offset: number) => {
+      if (!isPiClipboardPath(match)) return match;
+      if (skip.some((span) => offset >= span.start && offset < span.end)) {
+        return match;
+      }
+      if (text.startsWith("](", Math.max(0, offset - 2)) && offset >= 2) {
+        return match;
+      }
+      const key = normalizedPath(match);
+      const existing = assigned.get(key);
+      if (existing) return existing;
+
+      try {
+        const bytes = readFileSync(match);
+        const mimeType = detectImageMimeType(bytes);
+        if (!mimeType) return match;
+        const placeholder = `[Image #${next++}]`;
+        assigned.set(key, placeholder);
+        addedImages.push({
+          type: "image",
+          data: bytes.toString("base64"),
+          mimeType,
+        });
+        return placeholder;
+      } catch {
+        return match;
+      }
+    },
+  );
+
+  if (addedImages.length === 0) return undefined;
+  return {
+    text: transformed,
+    images: [...existingImages, ...addedImages],
+  };
+}
+
+/**
+ * Remove expired Pi clipboard screenshots from the temporary directory while
+ * leaving recent files and unrelated temp entries untouched.
+ */
+export function cleanupStaleClipboardImages(
+  directory = tmpdir(),
+  maxAgeMs = STALE_CLIPBOARD_MAX_AGE_MS,
+  now = Date.now(),
+): number {
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const name of entries) {
+    if (!PI_CLIPBOARD_IMAGE.test(name)) continue;
+    const filePath = join(directory, name);
+    try {
+      const info = statSync(filePath);
+      if (!info.isFile()) continue;
+      if (now - info.mtimeMs <= maxAgeMs) continue;
+      rmSync(filePath, { force: true });
+      removed += 1;
+    } catch {
+      // Best-effort cleanup; ignore locked or concurrently removed files.
+    }
+  }
+  return removed;
+}
 
 interface Attachment {
   readonly id: number;
@@ -544,17 +684,37 @@ export default function imagePaste(
   pi: ExtensionAPI,
   attachments = new ImageAttachmentStore(),
 ) {
-  // Rendering-only counterpart to submission expansion: the model still
-  // receives real paths, while the transcript keeps the compact placeholders
-  // that issue #413 asked for. Restricted to user messages so paths the
-  // assistant legitimately quotes are left untouched.
+  let cleanedStaleFiles = false;
+
+  // Rendering-only counterpart for non-vision fallback or historical messages:
+  // keeps compact placeholders in the transcript while assistant quotes stay
+  // untouched.
   pi.registerMarkdownTransformer((markdown, context) =>
     context.messageType === "user"
       ? collapseClipboardPaths(markdown)
       : markdown,
   );
 
+  pi.on("input", (event, ctx) => {
+    if (!ctx.model?.input?.includes("image")) {
+      return { action: "continue" };
+    }
+    const inlined = inlineClipboardImages(event.text, event.images);
+    if (!inlined) {
+      return { action: "continue" };
+    }
+    return {
+      action: "transform",
+      text: inlined.text,
+      images: inlined.images,
+    };
+  });
+
   pi.on("session_start", (_event, ctx) => {
+    if (!cleanedStaleFiles) {
+      cleanedStaleFiles = true;
+      cleanupStaleClipboardImages();
+    }
     attachments.clearDraft();
     installImagePasteEditor(pi, ctx, attachments);
   });

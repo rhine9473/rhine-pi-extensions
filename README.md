@@ -45,7 +45,7 @@ pi update --extensions
 | **`pi-ui-sessions`** | `/sessions` | 双栏历史会话选择器，实时预览对话与代码变更（`Ctrl+D` 删除 / `Ctrl+B` 子代理 / `Ctrl+T` 工作区） | — |
 | **`pi-ui-turn-time`** | 自动生效 | 每次回答结束后在底部显示极简分隔耗时线（如 `── ✓ 耗时 2s ────`） | — |
 | **`pi-ui-input-fold`** | 自动生效 | 粘贴或输入大段长日志时自动折叠显示，避免刷屏 | — |
-| **`pi-ui-image-paste`** | `Ctrl+V` | Windows 下截图粘贴自动折叠为 `[Image #1]` 占位块并支持直接读图 | 主要面向 Windows |
+| **`pi-ui-image-paste`** | `Ctrl+V` | 剪贴板截图折叠为 `[Image #1]` 并在发送时直出原生图片附件（省去 `read` 往返），启动时自动清理 7 天前临时图 | 支持非视觉模型自动回退 |
 
 ### 2. 工具与子代理 (`extensions/tools/pi-tool-*`)
 

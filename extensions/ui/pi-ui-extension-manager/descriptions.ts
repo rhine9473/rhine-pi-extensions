@@ -54,7 +54,7 @@ const persona = {
   'extensions/ui/pi-ui-turn-time/index.ts': '在每轮回答结束后显示极简全宽细分割线与总耗时（如 ── ✓ 耗时 1m24s ──）。',
   'extensions/ui/pi-ui-turn-index/index.ts': '在全屏上翻历史对话时于右侧显示 1 列极简轮次刻度轨，悬停展开鱼眼波浪与透明预览卡片，支持点击跳转、拖动预览和一键回原处。',
   'extensions/ui/pi-ui-input-fold/index.ts': '自动折叠终端里过长的粘贴日志和代码，防止刷屏；模型仍会收到完整原文。',
-  'extensions/ui/pi-ui-image-paste/index.ts': '优化图片粘贴与附件提示，把临时图片路径显示为简洁占位，并方便查看和管理附件。',
+  'extensions/ui/pi-ui-image-paste/index.ts': '将剪贴板图片折叠为 [Image #N] 并在发送时直出原生图片附件（省去 read 往返），启动时自动清理过期临时图。',
   'extensions/tools/pi-tool-subagents/index.ts': '通过 /subagents、/btw 和后台子代理工具并发分派独立任务，支持进度追踪与结果自动回传。',
   'extensions/tools/pi-tool-bash-timeout/index.ts': '为非交互/子代理会话里未指定超时的 Bash 命令设置 120 秒上限，防止任务无限挂死。',
   'extensions/tools/pi-tool-agy-compact/index.ts': '仅对 agy-cli 模型在上下文达到 450k 时自动触发 Pi 原生压缩（可用 /agy-compact 调整阈值或开关），避免触发 agy 后端自动压缩。',
