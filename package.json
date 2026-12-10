@@ -1,14 +1,14 @@
 {
   "name": "rhine-pi-extensions",
   "version": "1.0.0",
-  "description": "Pi Coding Agent 增强扩展套件：半透明圆角 TUI 美化、独立子代理与 Stravia 网关通道。",
+  "description": "Pi Coding Agent 增强扩展套件：半透明圆角 TUI 美化、独立子代理与实用工具。",
   "license": "MIT",
   "keywords": [
     "pi-package"
   ],
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs extensions/ui/*/*.test.mjs extensions/tools/*/*.test.mjs extensions/providers/*/*.test.mjs"
+    "test": "node --test tests/*.test.mjs extensions/ui/*/*.test.mjs extensions/tools/*/*.test.mjs"
   },
   "pi": {
     "extensions": [
@@ -25,8 +25,7 @@
       "./extensions/ui/pi-ui-image-paste",
       "./extensions/tools/pi-tool-subagents",
       "./extensions/tools/pi-tool-bash-timeout",
-      "./extensions/tools/pi-tool-agy-compact",
-      "./extensions/providers/pi-provider-stravia/index.ts"
+      "./extensions/tools/pi-tool-agy-compact"
     ],
     "skills": [
       "./extensions/tools/pi-tool-subagents/skills/subagents"

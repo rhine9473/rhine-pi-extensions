@@ -1,6 +1,6 @@
 # rhine-pi-extensions
 
-一套面向 [Pi Coding Agent](https://github.com/earendil-works/pi-coding-agent) 的增强扩展套件，涵盖 **半透明圆角 TUI 美化**、**独立子代理与超时工具** 以及 **Stravia 本地网关模型通道**。
+一套面向 [Pi Coding Agent](https://github.com/earendil-works/pi-coding-agent) 的增强扩展套件，涵盖 **半透明圆角 TUI 美化** 与 **独立子代理、实用工具**。
 
 所有扩展均可通过内置的 `/extension-manager` **按需单项开关**，不必全盘照单全收。
 
@@ -54,12 +54,6 @@ pi update --extensions
 | **`pi-tool-subagents`** | `/subagents` · `/btw` | 独立上下文子代理调度与后台并发执行，支持 `worktree` 隔离、进度监控与结果自动回传（附带 `subagents` skill） |
 | **`pi-tool-bash-timeout`** | 自动生效 | 为非交互式子任务的 Bash 命令增加 120 秒自动超时兜底，防止进程挂死 |
 | **`pi-tool-agy-compact`** | 自动生效 / `/agy-compact` | 仅对 `agy-cli/*` 模型在上下文达到 450k 时自动触发 Pi 原生压缩（支持 `/agy-compact 480k`、`on`/`off`/`now` 及 `PI_AGY_COMPACT_THRESHOLD`），抢在 `agy` 后端自动压缩之前收口 |
-
-### 3. 模型通道 (`extensions/providers/pi-provider-*`)
-
-| 扩展 | 命令 | 功能说明 |
-| :--- | :--- | :--- |
-| **`pi-provider-stravia`** | 自动生效 / `/login stravia` | 通过本地 Stravia 网关（默认 `127.0.0.1:23471`）接入上游模型，自动清洗 Pi 系统提示词指纹减少 429 误拦截（密钥读取自 `STRAVIA_API_KEY`、本地 `models.json` 或 `/login stravia`） |
 
 ---
 
