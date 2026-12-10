@@ -57,7 +57,7 @@ const persona = {
   'extensions/ui/pi-ui-image-paste/index.ts': '将剪贴板图片折叠为 [Image #N] 并在发送时直出原生图片附件（省去 read 往返），启动时自动清理过期临时图。',
   'extensions/tools/pi-tool-subagents/index.ts': '通过 /subagents、/btw 和后台子代理工具并发分派独立任务，支持进度追踪与结果自动回传。',
   'extensions/tools/pi-tool-bash-timeout/index.ts': '为非交互/子代理会话里未指定超时的 Bash 命令设置 120 秒上限，防止任务无限挂死。',
-  'extensions/tools/pi-tool-agy-compact/index.ts': '仅对 agy-cli 模型在上下文达到 450k 时自动触发 Pi 原生压缩（可用 /agy-compact 调整阈值或开关），避免触发 agy 后端自动压缩。',
+  'extensions/tools/pi-tool-agy-compact/index.ts': '自动为所有 agy-cli 模型同步 Pi 原生 450k 压缩阈值（compaction.modelOverrides），全程走原生压缩与 /compact。',
 };
 
 function readHead(file) {

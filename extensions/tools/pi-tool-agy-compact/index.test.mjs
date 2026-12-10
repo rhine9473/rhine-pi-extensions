@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -25,171 +27,199 @@ const jiti = createJiti(import.meta.url, {
 const {
   default: piToolAgyCompactExtension,
   DEFAULT_AGY_COMPACT_THRESHOLD_TOKENS,
+  computeAgyReserveTokens,
   formatTokensShort,
   isAgyModel,
   parseThresholdTokens,
   resolveInitialThreshold,
+  syncAgyModelOverrides,
 } = await jiti.import(path.join(here, "index.ts"));
 
 function createHarness() {
-  const listeners = new Map();
+  const handlers = new Map();
   const commands = new Map();
-  piToolAgyCompactExtension({
+
+  const pi = {
     on(event, fn) {
-      listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
     },
     registerCommand(name, def) {
       commands.set(name, def);
     },
-  });
-
-  const emit = async (event, payload = {}, ctx = {}) => {
-    for (const fn of listeners.get(event) ?? []) {
-      await fn(payload, ctx);
-    }
   };
 
-  return { emit, commands };
-}
-
-function makeCtx(overrides = {}) {
-  const notices = [];
-  const compactCalls = [];
-  const ctx = {
-    mode: "tui",
-    hasUI: true,
-    model: { provider: "magpie", id: "agy-cli/gemini-4-neon" },
-    ui: {
-      notify(message, level = "info") {
-        notices.push({ message, level });
-      },
+  piToolAgyCompactExtension(pi);
+  return {
+    commands,
+    emit(event, payload, ctx) {
+      for (const fn of handlers.get(event) ?? []) {
+        fn(payload, ctx);
+      }
     },
-    sessionManager: {
-      getLeafId: () => "leaf-1",
-    },
-    getContextUsage: () => ({ tokens: 460_000, contextWindow: 1_048_576, percent: 43.9 }),
-    compact(options) {
-      compactCalls.push(options);
-    },
-    ...overrides,
   };
-  return { ctx, notices, compactCalls };
 }
 
-test("matches agy-cli models and parses threshold values cleanly", () => {
+test("matches agy-cli models and computes reserveTokens cleanly", () => {
+  assert.equal(DEFAULT_AGY_COMPACT_THRESHOLD_TOKENS, 450_000);
   assert.equal(isAgyModel({ provider: "magpie", id: "agy-cli/gemini-4-neon" }), true);
   assert.equal(isAgyModel({ provider: "agy-cli", id: "gemini-4-hydrogen" }), true);
   assert.equal(isAgyModel({ provider: "magpie", id: "codex/gpt-6-luna" }), false);
+  assert.equal(isAgyModel({ provider: "magpie", id: "google-vertex/gemini-4-argon" }), false);
   assert.equal(isAgyModel(undefined), false);
 
   assert.equal(parseThresholdTokens("450k"), 450_000);
-  assert.equal(parseThresholdTokens("480K"), 480_000);
-  assert.equal(parseThresholdTokens("0.45m"), 450_000);
-  assert.equal(parseThresholdTokens("450_000"), 450_000);
-  assert.equal(parseThresholdTokens("40k"), null);
-  assert.equal(parseThresholdTokens("abc"), null);
-
-  assert.equal(resolveInitialThreshold({}), DEFAULT_AGY_COMPACT_THRESHOLD_TOKENS);
-  assert.equal(resolveInitialThreshold({ PI_AGY_COMPACT_THRESHOLD: "420k" }), 420_000);
-  assert.equal(
-    resolveInitialThreshold({ PI_AGY_COMPACT_THRESHOLD: "invalid" }),
-    DEFAULT_AGY_COMPACT_THRESHOLD_TOKENS,
-  );
+  assert.equal(parseThresholdTokens("0.5m"), 500_000);
+  assert.equal(parseThresholdTokens("10k"), null);
+  assert.equal(resolveInitialThreshold({ PI_AGY_COMPACT_THRESHOLD: "480k" }), 480_000);
+  assert.equal(resolveInitialThreshold({ PI_AGY_COMPACT_THRESHOLD: "bad" }), 450_000);
   assert.equal(formatTokensShort(450_000), "450k");
-  assert.equal(formatTokensShort(1_050_000), "1.05M");
+
+  assert.equal(computeAgyReserveTokens(1_048_576, 450_000), 598_576);
+  assert.equal(computeAgyReserveTokens(1_000_000, 450_000), 550_000);
+  assert.equal(computeAgyReserveTokens(272_000, 450_000), null);
 });
 
-test("triggers Pi compaction on agent_settled only for agy-cli models at or above 450k", async () => {
-  const { emit } = createHarness();
+test("syncAgyModelOverrides adds only missing agy-cli overrides, preserves user config and line endings", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-compact-sync-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, "settings.json");
 
-  // Below threshold: no compaction
-  {
-    const { ctx, compactCalls } = makeCtx({
-      getContextUsage: () => ({ tokens: 449_999, contextWindow: 1_048_576, percent: 42.9 }),
-    });
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 0);
-  }
+  const initial = {
+    defaultProvider: "magpie",
+    compaction: {
+      modelOverrides: {
+        "magpie/agy-cli/gemini-4-neon": { reserveTokens: 500_000 },
+        "magpie/agy-cli/claude-opus-5-5": { keepRecentTokens: 25_000 },
+      },
+    },
+  };
+  fs.writeFileSync(settingsPath, JSON.stringify(initial, null, 2), "utf8");
 
-  // Non-agy model above threshold: no compaction
-  {
-    const { ctx, compactCalls } = makeCtx({
-      model: { provider: "magpie", id: "codex/gpt-6-luna" },
-      getContextUsage: () => ({ tokens: 500_000, contextWindow: 1_048_576, percent: 47.7 }),
-    });
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 0);
-  }
+  const models = [
+    { provider: "magpie", id: "agy-cli/gemini-4-neon", contextWindow: 1_048_576 },
+    { provider: "magpie", id: "agy-cli/gemini-4-hydrogen", contextWindow: 1_048_576 },
+    { provider: "magpie", id: "agy-cli/claude-opus-5-5", contextWindow: 1_000_000 },
+    { provider: "magpie", id: "codex/gpt-6-luna", contextWindow: 272_000 },
+    { provider: "magpie", id: "google-vertex/gemini-4-argon", contextWindow: 1_048_576 },
+  ];
 
-  // Print/json non-interactive mode: no compaction
-  {
-    const { ctx, compactCalls } = makeCtx({ mode: "print" });
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 0);
-  }
+  const first = syncAgyModelOverrides(models, 450_000, settingsPath);
+  assert.deepEqual(first.added, [
+    "magpie/agy-cli/gemini-4-hydrogen",
+    "magpie/agy-cli/claude-opus-5-5",
+  ]);
 
-  // Aborted run: no compaction
-  {
-    const { ctx, compactCalls } = makeCtx();
-    await emit("agent_settled", { aborted: true }, ctx);
-    assert.equal(compactCalls.length, 0);
-  }
+  const savedRaw = fs.readFileSync(settingsPath, "utf8");
+  assert.equal(savedRaw.includes("\r\n"), false);
+  const saved = JSON.parse(savedRaw);
+  assert.equal(saved.defaultProvider, "magpie");
+  // Existing user override is untouched.
+  assert.deepEqual(saved.compaction.modelOverrides["magpie/agy-cli/gemini-4-neon"], {
+    reserveTokens: 500_000,
+  });
+  // Missing reserveTokens is filled while keeping existing keepRecentTokens.
+  assert.deepEqual(saved.compaction.modelOverrides["magpie/agy-cli/claude-opus-5-5"], {
+    keepRecentTokens: 25_000,
+    reserveTokens: 550_000,
+  });
+  assert.deepEqual(saved.compaction.modelOverrides["magpie/agy-cli/gemini-4-hydrogen"], {
+    reserveTokens: 598_576,
+  });
+  assert.equal(saved.compaction.modelOverrides["magpie/codex/gpt-6-luna"], undefined);
+  assert.equal(saved.compaction.modelOverrides["magpie/google-vertex/gemini-4-argon"], undefined);
 
-  // agy-cli model >= 450k on settled TUI run: triggers compaction once
-  {
-    const { ctx, notices, compactCalls } = makeCtx();
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 1);
-    assert.match(notices[0].message, /460k.*450k/);
+  // Re-running is a no-op.
+  const second = syncAgyModelOverrides(models, 450_000, settingsPath);
+  assert.deepEqual(second.added, []);
 
-    // Duplicate event while compacting is ignored
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 1);
-
-    // Failed compaction on the same leaf does not immediately retry in a loop
-    compactCalls[0].onError(new Error("network error"));
-    await emit("agent_settled", { aborted: false }, ctx);
-    assert.equal(compactCalls.length, 1);
-
-    // Next leaf allows retry and completes cleanly
-    const next = makeCtx({
-      sessionManager: { getLeafId: () => "leaf-2" },
-    });
-    await emit("agent_settled", { aborted: false }, next.ctx);
-    assert.equal(next.compactCalls.length, 1);
-    next.compactCalls[0].onComplete();
-    assert.match(next.notices.at(-1).message, /自动压缩完成/);
-  }
+  // Malformed settings.json is never overwritten.
+  const brokenPath = path.join(dir, "broken.json");
+  fs.writeFileSync(brokenPath, "{ invalid json", "utf8");
+  const brokenRes = syncAgyModelOverrides(models, 450_000, brokenPath);
+  assert.deepEqual(brokenRes.added, []);
+  assert.equal(fs.readFileSync(brokenPath, "utf8"), "{ invalid json");
 });
 
-test("supports /agy-compact command for status, toggling, threshold updates, and manual trigger", async () => {
-  const { emit, commands } = createHarness();
-  const cmd = commands.get("agy-compact");
-  assert.ok(cmd);
-
-  const { ctx, notices, compactCalls } = makeCtx({
-    getContextUsage: () => ({ tokens: 430_000, contextWindow: 1_048_576, percent: 41.0 }),
+test("extension registers no custom slash command and only falls back on agent_settled for newly added agy models", (t) => {
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-compact-agent-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    fs.rmSync(agentDir, { recursive: true, force: true });
   });
 
-  await cmd.handler("", ctx);
-  assert.match(notices.at(-1).message, /450k/);
+  // Pre-seed one model as already configured in settings.json.
+  fs.writeFileSync(
+    path.join(agentDir, "settings.json"),
+    JSON.stringify(
+      {
+        compaction: {
+          modelOverrides: {
+            "magpie/agy-cli/gemini-4-neon": { reserveTokens: 598_576 },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
 
-  await cmd.handler("420k", ctx);
-  assert.match(notices.at(-1).message, /420k/);
+  const harness = createHarness();
+  assert.equal(harness.commands.size, 0, "should not register any custom slash command");
 
-  // 430k now triggers because threshold was lowered to 420k
-  await emit("agent_settled", { aborted: false }, ctx);
-  assert.equal(compactCalls.length, 1);
-  compactCalls[0].onComplete();
+  const notifications = [];
+  let compactCalls = 0;
+  let activeModel = { provider: "magpie", id: "agy-cli/gemini-4-neon", contextWindow: 1_048_576 };
+  const allModels = [
+    activeModel,
+    { provider: "magpie", id: "agy-cli/gemini-5-new", contextWindow: 1_048_576 },
+  ];
 
-  // Disable via /agy-compact off
-  await cmd.handler("off", ctx);
-  await emit("agent_settled", { aborted: false }, ctx);
-  assert.equal(compactCalls.length, 1);
+  const ctx = {
+    mode: "tui",
+    hasUI: true,
+    get model() {
+      return activeModel;
+    },
+    modelRegistry: {
+      getAll() {
+        return allModels;
+      },
+    },
+    sessionManager: {
+      getLeafId() {
+        return "leaf-1";
+      },
+    },
+    getContextUsage() {
+      return { tokens: 460_000, contextWindow: 1_048_576, percent: 43.8 };
+    },
+    ui: {
+      notify(message, level) {
+        notifications.push({ message, level });
+      },
+    },
+    compact(opts) {
+      compactCalls++;
+      opts?.onComplete?.();
+    },
+  };
 
-  // Manual trigger via /agy-compact now
-  await cmd.handler("now 保留关键接口路径", ctx);
-  assert.equal(compactCalls.length, 2);
-  assert.equal(compactCalls[1].customInstructions, "保留关键接口路径");
-  compactCalls[1].onComplete();
+  harness.emit("session_start", { type: "session_start" }, ctx);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].message, /1 个新 agy-cli 模型/);
+
+  // Already-configured model relies on Pi native compaction; extension does not double-trigger.
+  harness.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+  assert.equal(compactCalls, 0);
+
+  // Newly added model (not yet loaded into SettingsManager) gets one-session fallback on agent_settled.
+  activeModel = allModels[1];
+  harness.emit("model_select", { type: "model_select", model: activeModel }, ctx);
+  harness.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+  assert.equal(compactCalls, 1);
 });

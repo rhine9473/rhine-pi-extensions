@@ -1,16 +1,36 @@
 /**
- * Automatically triggers Pi's native compaction for `agy-cli/*` models once
- * context reaches 450K tokens (configurable via `PI_AGY_COMPACT_THRESHOLD` or
- * `/agy-compact`), keeping compaction under Pi's control before `agy`'s own
- * backend auto-compaction (~550K) kicks in.
+ * Keeps Pi's native `compaction.modelOverrides` in sync for all `agy-cli/*`
+ * models so Pi's built-in compaction (including mid-run compaction between tool
+ * turns) triggers at 450K tokens (configurable via `PI_AGY_COMPACT_THRESHOLD`)
+ * before `agy`'s own backend auto-compaction (~550K) kicks in.
+ *
+ * Manual compaction stays unified on Pi's native `/compact` command.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 
 export const DEFAULT_AGY_COMPACT_THRESHOLD_TOKENS = 450_000;
 export const MIN_AGY_COMPACT_THRESHOLD_TOKENS = 50_000;
 
-export function isAgyModel(model?: { provider?: string; id?: string }): boolean {
+export interface AgyModelLike {
+  provider?: string;
+  id?: string;
+  contextWindow?: number;
+}
+
+export interface SyncOverridesResult {
+  added: string[];
+  settingsPath: string;
+}
+
+export function isAgyModel(model?: AgyModelLike): boolean {
   if (!model) return false;
   if (typeof model.provider === "string" && model.provider.toLowerCase() === "agy-cli") {
     return true;
@@ -51,9 +71,123 @@ export function formatTokensShort(tokens: number): string {
   return `${tokens}`;
 }
 
+export function computeAgyReserveTokens(contextWindow: number, thresholdTokens: number): number | null {
+  if (!Number.isFinite(contextWindow) || contextWindow <= thresholdTokens) return null;
+  const reserve = Math.round(contextWindow - thresholdTokens);
+  return Number.isSafeInteger(reserve) && reserve > 0 ? reserve : null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Sync missing `compaction.modelOverrides` entries for all `agy-cli/*` models
+ * into global `settings.json` without overwriting any user-configured entry.
+ */
+export function syncAgyModelOverrides(
+  models: readonly AgyModelLike[],
+  thresholdTokens: number,
+  settingsPath = join(getAgentDir(), "settings.json"),
+): SyncOverridesResult {
+  const candidates = new Map<string, number>();
+  for (const model of models) {
+    if (!isAgyModel(model)) continue;
+    if (typeof model.provider !== "string" || typeof model.id !== "string") continue;
+    if (typeof model.contextWindow !== "number") continue;
+    const reserveTokens = computeAgyReserveTokens(model.contextWindow, thresholdTokens);
+    if (reserveTokens === null) continue;
+    candidates.set(`${model.provider}/${model.id}`, reserveTokens);
+  }
+  if (candidates.size === 0) {
+    return { added: [], settingsPath };
+  }
+
+  let raw = "";
+  let parsed: Record<string, unknown> = {};
+  const existed = existsSync(settingsPath);
+  if (existed) {
+    try {
+      raw = readFileSync(settingsPath, "utf8");
+      const data = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      if (!isPlainObject(data)) return { added: [], settingsPath };
+      parsed = data;
+    } catch {
+      // Never overwrite malformed or unreadable settings.json.
+      return { added: [], settingsPath };
+    }
+  }
+
+  if (parsed.compaction !== undefined && !isPlainObject(parsed.compaction)) {
+    return { added: [], settingsPath };
+  }
+  const compaction: Record<string, unknown> = isPlainObject(parsed.compaction)
+    ? { ...parsed.compaction }
+    : {};
+
+  if (compaction.modelOverrides !== undefined && !isPlainObject(compaction.modelOverrides)) {
+    return { added: [], settingsPath };
+  }
+  const modelOverrides: Record<string, unknown> = isPlainObject(compaction.modelOverrides)
+    ? { ...compaction.modelOverrides }
+    : {};
+
+  const added: string[] = [];
+  for (const [modelKey, reserveTokens] of candidates) {
+    const existing = modelOverrides[modelKey];
+    if (isPlainObject(existing) && typeof existing.reserveTokens === "number") {
+      continue;
+    }
+    if (existing !== undefined && !isPlainObject(existing)) {
+      continue;
+    }
+    modelOverrides[modelKey] = {
+      ...(isPlainObject(existing) ? existing : {}),
+      reserveTokens,
+    };
+    added.push(modelKey);
+  }
+
+  if (added.length === 0) {
+    return { added: [], settingsPath };
+  }
+
+  const next = {
+    ...parsed,
+    compaction: {
+      ...compaction,
+      modelOverrides,
+    },
+  };
+
+  const useCrlf = raw.includes("\r\n");
+  const hasTrailingNewline = existed ? raw.endsWith("\n") : true;
+  let serialized = JSON.stringify(next, null, 2);
+  if (useCrlf) serialized = serialized.replace(/\n/g, "\r\n");
+  if (hasTrailingNewline) serialized += useCrlf ? "\r\n" : "\n";
+
+  const tmpPath = `${settingsPath}.agy-compact-${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dirname(settingsPath), { recursive: true });
+    writeFileSync(tmpPath, serialized, "utf8");
+    renameSync(tmpPath, settingsPath);
+  } catch {
+    if (existsSync(tmpPath)) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore best-effort temp cleanup errors.
+      }
+    }
+    return { added: [], settingsPath };
+  }
+
+  return { added, settingsPath };
+}
+
 export default function piToolAgyCompactExtension(pi: ExtensionAPI) {
-  let enabled = true;
-  let thresholdTokens = resolveInitialThreshold();
+  const thresholdTokens = resolveInitialThreshold();
+  const newlyAddedKeys = new Set<string>();
   let compacting = false;
   let lastAttemptedLeafId: string | null = null;
 
@@ -72,40 +206,35 @@ export default function piToolAgyCompactExtension(pi: ExtensionAPI) {
     lastAttemptedLeafId = null;
   };
 
-  const runCompact = (
-    ctx: ExtensionContext,
-    options: { reasonText: string; leafId: string | null; customInstructions?: string },
-  ) => {
-    compacting = true;
-    lastAttemptedLeafId = options.leafId;
-    notify(ctx, options.reasonText, "info");
+  const syncFromContext = (ctx: ExtensionContext, extraModel?: AgyModelLike) => {
+    const models: AgyModelLike[] = [];
     try {
-      ctx.compact({
-        customInstructions: options.customInstructions,
-        onComplete: () => {
-          compacting = false;
-          lastAttemptedLeafId = null;
-          notify(ctx, "Pi 自动压缩完成", "info");
-        },
-        onError: (error) => {
-          compacting = false;
-          const msg = error instanceof Error ? error.message : String(error);
-          if (msg === "Already compacted" || msg === "Compaction cancelled") {
-            notify(ctx, `已跳过自动压缩：${msg}`, "info");
-            return;
-          }
-          notify(ctx, `Pi 自动压缩失败：${msg}`, "error");
-        },
-      });
-    } catch (error) {
-      compacting = false;
-      const msg = error instanceof Error ? error.message : String(error);
-      notify(ctx, `Pi 自动压缩触发失败：${msg}`, "error");
+      const registered = ctx.modelRegistry?.getAll?.();
+      if (Array.isArray(registered)) models.push(...registered);
+    } catch {
+      // Ignore registry read issues; still check active model below.
+    }
+    if (ctx.model) models.push(ctx.model);
+    if (extraModel) models.push(extraModel);
+
+    const { added } = syncAgyModelOverrides(models, thresholdTokens);
+    if (added.length > 0) {
+      for (const key of added) newlyAddedKeys.add(key);
+      notify(
+        ctx,
+        `已为 ${added.length} 个新 agy-cli 模型同步 Pi 原生 ${formatTokensShort(thresholdTokens)} 压缩阈值（下次启动或 /reload 后全链路生效）`,
+        "info",
+      );
     }
   };
 
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
     resetTransientState();
+    syncFromContext(ctx);
+  });
+
+  pi.on("model_select", (event, ctx) => {
+    syncFromContext(ctx, event.model);
   });
 
   pi.on("session_shutdown", () => {
@@ -117,10 +246,15 @@ export default function piToolAgyCompactExtension(pi: ExtensionAPI) {
     lastAttemptedLeafId = null;
   });
 
+  // Fallback only for newly discovered agy-cli models written during this process
+  // before SettingsManager reloads settings.json on the next launch or /reload.
   pi.on("agent_settled", (event, ctx) => {
-    if (!enabled || compacting || event?.aborted) return;
+    if (compacting || event?.aborted) return;
     if (ctx.mode === "print" || ctx.mode === "json") return;
-    if (!isAgyModel(ctx.model)) return;
+    if (!ctx.model || !isAgyModel(ctx.model)) return;
+
+    const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
+    if (!newlyAddedKeys.has(modelKey)) return;
 
     const usage = ctx.getContextUsage();
     const currentTokens = usage?.tokens ?? null;
@@ -129,78 +263,25 @@ export default function piToolAgyCompactExtension(pi: ExtensionAPI) {
     const leafId = ctx.sessionManager?.getLeafId?.() ?? null;
     if (leafId !== null && leafId === lastAttemptedLeafId) return;
 
-    runCompact(ctx, {
-      reasonText: `agy-cli 上下文已达 ${formatTokensShort(currentTokens)}（≥ ${formatTokensShort(thresholdTokens)}），自动触发 Pi 压缩…`,
-      leafId,
-    });
-  });
-
-  pi.registerCommand("agy-compact", {
-    description: "查看或调整 agy-cli 自动触发 Pi 压缩的阈值（默认 450k）",
-    handler: async (args, ctx) => {
-      const trimmed = args.trim();
-      const lower = trimmed.toLowerCase();
-
-      if (!trimmed || lower === "status") {
-        const usage = ctx.getContextUsage();
-        const currentText =
-          usage?.tokens !== null && usage?.tokens !== undefined
-            ? formatTokensShort(usage.tokens)
-            : "未知";
-        const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "未选择";
-        const matched = isAgyModel(ctx.model) ? "已命中" : "未命中";
-        notify(
-          ctx,
-          `agy-compact：${enabled ? "已开启" : "已关闭"} · 阈值 ${formatTokensShort(thresholdTokens)} · 当前模型 ${modelLabel}（${matched}）· 上下文 ${currentText}`,
-          "info",
-        );
-        return;
-      }
-
-      if (lower === "off" || lower === "disable") {
-        enabled = false;
-        notify(ctx, "已暂停本会话的 agy-cli 自动压缩", "info");
-        return;
-      }
-
-      if (lower === "on" || lower === "enable") {
-        enabled = true;
-        lastAttemptedLeafId = null;
-        notify(
-          ctx,
-          `已开启本会话的 agy-cli 自动压缩（阈值 ${formatTokensShort(thresholdTokens)}）`,
-          "info",
-        );
-        return;
-      }
-
-      if (lower === "now" || lower.startsWith("now ")) {
-        if (compacting) {
-          notify(ctx, "Pi 压缩正在进行中…", "info");
-          return;
-        }
-        const instructions = trimmed.slice(3).trim() || undefined;
-        runCompact(ctx, {
-          reasonText: "正在手动触发 Pi 压缩…",
-          leafId: ctx.sessionManager?.getLeafId?.() ?? null,
-          customInstructions: instructions,
-        });
-        return;
-      }
-
-      const parsed = parseThresholdTokens(trimmed);
-      if (parsed === null) {
-        notify(
-          ctx,
-          `无效参数 "${trimmed}"。用法：/agy-compact [status | on | off | now | 450k]（阈值最低 ${formatTokensShort(MIN_AGY_COMPACT_THRESHOLD_TOKENS)}）`,
-          "warning",
-        );
-        return;
-      }
-
-      thresholdTokens = parsed;
-      lastAttemptedLeafId = null;
-      notify(ctx, `agy-cli 自动压缩阈值已设为 ${formatTokensShort(thresholdTokens)}`, "info");
-    },
+    compacting = true;
+    lastAttemptedLeafId = leafId;
+    notify(
+      ctx,
+      `新 agy-cli 模型上下文已达 ${formatTokensShort(currentTokens)}（≥ ${formatTokensShort(thresholdTokens)}），触发 Pi 原生压缩…`,
+      "info",
+    );
+    try {
+      ctx.compact({
+        onComplete: () => {
+          compacting = false;
+          lastAttemptedLeafId = null;
+        },
+        onError: () => {
+          compacting = false;
+        },
+      });
+    } catch {
+      compacting = false;
+    }
   });
 }
