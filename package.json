@@ -24,8 +24,7 @@
       "./extensions/ui/pi-ui-input-fold",
       "./extensions/ui/pi-ui-image-paste",
       "./extensions/tools/pi-tool-subagents",
-      "./extensions/tools/pi-tool-bash-timeout",
-      "./extensions/tools/pi-tool-c-guard"
+      "./extensions/tools/pi-tool-bash-timeout"
     ],
     "skills": [
       "./extensions/tools/pi-tool-subagents/skills/subagents"
