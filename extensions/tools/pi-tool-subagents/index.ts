@@ -560,6 +560,7 @@ export default function (
   let sessionContext: ExtensionContext | undefined;
   let ui: ExtensionUIContext | undefined;
   let unsubStatus: (() => void) | undefined;
+  let statusSyncTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * Settled subagents are an unread notice: the user's next explicit request
    * acknowledges everything that had already finished.
@@ -676,8 +677,14 @@ export default function (
         manager.view.setOnSettled(onSettled);
         unsubStatus?.();
         unsubStatus = manager.view.subscribe(() => {
-          persistChildSessions(manager);
-          updateStatus(manager);
+          if (statusSyncTimer) return;
+          statusSyncTimer = setTimeout(() => {
+            statusSyncTimer = undefined;
+            if (navigationManager !== manager) return;
+            persistChildSessions(manager);
+            updateStatus(manager);
+          }, 32);
+          statusSyncTimer.unref?.();
         });
         persistChildSessions(manager);
         updateStatus(manager);
@@ -723,6 +730,7 @@ export default function (
       ? selectSubagentStripEntry(
           navigationManager.view.list(),
           settledAcknowledgedAt,
+          { compact: dashboardOpen },
         )
       : undefined;
 
@@ -781,6 +789,7 @@ export default function (
     if (dashboardOpen || ctx.mode !== "tui") return;
     dashboardOpen = true;
     stripState.focused = false;
+    updateSubagentWidget();
     let manager: SubagentManagerShape | undefined;
     try {
       manager = await getManager();
@@ -794,6 +803,7 @@ export default function (
     } finally {
       dashboardOpen = false;
       if (manager) updateStatus(manager);
+      else updateSubagentWidget();
     }
   };
 
@@ -965,6 +975,8 @@ export default function (
       navigationLayerRegistered = false;
     }
     resultDelivery.clear();
+    if (statusSyncTimer) clearTimeout(statusSyncTimer);
+    statusSyncTimer = undefined;
     unsubStatus?.();
     unsubStatus = undefined;
     unregisterWebCapability?.();

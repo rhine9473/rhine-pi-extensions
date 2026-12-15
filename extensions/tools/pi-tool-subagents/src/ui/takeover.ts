@@ -26,7 +26,13 @@ import {
   formatContextUtilization,
   formatSubagentSpend,
 } from "../../../../../shared/context-utilization.ts";
-import { SPINNER_INTERVAL_MS, spinnerFrame } from "../../../../../shared/spinner.ts";
+import { SPINNER_INTERVAL_MS } from "../../../../../shared/spinner.ts";
+import {
+  describeSubagentActivity,
+  formatSubagentActivity,
+  subagentStatusGlyph,
+  type ThinkingHintState,
+} from "../../navigation.ts";
 import type { SubagentReadModel } from "../manager.ts";
 import { subagentTranscriptDocument } from "./transcript.ts";
 
@@ -43,8 +49,8 @@ function configuredKeys(
 
 /**
  * One spinner definition for the whole subagent UI: the dashboard glyph, the
- * takeover header, and the transcript's live tools must animate in step, so the
- * frames and their cadence live in `shared/spinner.ts` and are imported here.
+ * takeover header, and the below-editor monitor share `subagentStatusGlyph`
+ * so running/done/interrupted/failed icons stay identical everywhere.
  */
 function statusGlyph(
   snap: SubagentSnapshot,
@@ -52,18 +58,7 @@ function statusGlyph(
   now = Date.now(),
   selected = false,
 ): string {
-  // A selected row keeps its state glyph and borrows the accent tone, so the
-  // list never hides what is still running behind a selection marker.
-  const tone = (color: "warning" | "success" | "error") =>
-    selected ? ("accent" as const) : color;
-  switch (snap.status) {
-    case "running":
-      return theme.fg(tone("warning"), spinnerFrame(now));
-    case "done":
-      return theme.fg(tone("success"), "✓");
-    case "error":
-      return theme.fg(tone("error"), "✗");
-  }
+  return subagentStatusGlyph(snap, theme, now, selected);
 }
 
 // --- Entry points --------------------------------------------------------------
@@ -174,6 +169,9 @@ export class SubagentDashboard implements Component {
 
   private closed = false;
   private ticker?: ReturnType<typeof setInterval>;
+  private tickerIntervalMs?: number;
+  private renderTimer?: ReturnType<typeof setTimeout>;
+  private readonly thinkingCache = new Map<string, ThinkingHintState>();
   private unsubChange: () => void;
 
   constructor(
@@ -193,7 +191,7 @@ export class SubagentDashboard implements Component {
     this.refreshTicker();
     this.unsubChange = view.subscribe(() => {
       this.refreshTicker();
-      this.tui.requestRender();
+      this.scheduleRender();
     });
   }
 
@@ -201,18 +199,37 @@ export class SubagentDashboard implements Component {
     return this.view.list();
   }
 
+  private scheduleRender() {
+    if (this.renderTimer || this.closed) return;
+    // Throttle rapid streaming token updates so concurrent subagents don't
+    // repaint the picker at ~60fps while leaving keypress feedback instant.
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = undefined;
+      if (!this.closed) this.tui.requestRender();
+    }, 80);
+    this.renderTimer.unref?.();
+  }
+
   private refreshTicker() {
     const interval = this.subs().some((snap) => snap.status === "running")
       ? SPINNER_INTERVAL_MS
       : 1000;
+    if (this.ticker && this.tickerIntervalMs === interval) return;
     if (this.ticker) clearInterval(this.ticker);
+    this.tickerIntervalMs = interval;
     this.ticker = setInterval(() => this.tui.requestRender(), interval);
+    this.ticker.unref?.();
   }
 
   private cleanup() {
     if (this.closed) return false;
     this.closed = true;
     if (this.ticker) clearInterval(this.ticker);
+    this.ticker = undefined;
+    this.tickerIntervalMs = undefined;
+    if (this.renderTimer) clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
+    this.thinkingCache.clear();
     this.unsubChange();
     return true;
   }
@@ -345,26 +362,32 @@ export class SubagentDashboard implements Component {
     }
     const visible = subs.slice(start, start + visibleHeight);
 
+    const maxTitleW = visible.reduce(
+      (max, snap) =>
+        Math.max(
+          max,
+          visibleWidth(sanitizeSubagentDisplayLine(snap.title) || snap.id),
+        ),
+      0,
+    );
+    const titleCap = Math.min(20, Math.max(8, Math.floor(width * 0.24)));
+    const titleColWidth = Math.max(8, Math.min(maxTitleW, titleCap));
+
     for (let i = 0; i < visible.length; i++) {
       const snap = visible[i];
       const index = start + i;
       const isSelected = index === this.selection.index;
 
       // One glyph column: a selected row tints its status glyph with the
-      // accent tone instead of stacking a second marker. The live tool name
-      // is deliberately absent: it flickers with every tool call and says
-      // nothing the user acts on.
+      // accent tone instead of stacking a second marker.
       const glyph = statusGlyph(snap, theme, now, isSelected);
       const safeTitle = sanitizeSubagentDisplayLine(snap.title) || snap.id;
-      const title = isSelected
-        ? theme.fg("accent", safeTitle)
-        : theme.fg("text", safeTitle);
       const prefix = ` ${glyph} `;
+      const prefixW = visibleWidth(prefix);
 
       const utilization = formatContextUtilization(snap.usage);
       const spend = formatSubagentSpend(snap.spend);
       const metadata = [
-        theme.fg("muted", snap.backend),
         theme.fg(
           "muted",
           sanitizeSubagentDisplayLine(snap.meta.modelLabel ?? "?") || "?",
@@ -374,20 +397,49 @@ export class SubagentDashboard implements Component {
         theme.fg("muted", formatElapsed(snap)),
       ];
       const dot = theme.fg("dim", " · ");
-      // Preserve elapsed and the activity-bearing left side longest. Shed the
-      // least useful metadata as a segment instead of clipping a joined tail.
+      // Preserve elapsed, title, and live activity longest. Shed the least
+      // useful metadata segments from the left before starving the activity column.
+      const maxRightWidth = Math.max(10, width - prefixW - titleColWidth - 18);
       while (
         metadata.length > 1 &&
-        visibleWidth(metadata.join(dot)) > Math.max(0, width - 16)
+        visibleWidth(metadata.join(dot)) > maxRightWidth
       ) {
         metadata.shift();
       }
       const right = metadata.join(dot);
       const rightWidth = visibleWidth(right);
       const leftMax = Math.max(0, width - rightWidth - (right ? 2 : 0));
-      const left =
-        prefix +
-        truncateToWidth(title, Math.max(0, leftMax - visibleWidth(prefix)));
+
+      const availableForLeft = Math.max(0, leftMax - prefixW);
+      let left: string;
+      if (availableForLeft >= titleColWidth + 10) {
+        const clippedTitle = truncateToWidth(safeTitle, titleColWidth, "…");
+        const titlePad = Math.max(0, titleColWidth - visibleWidth(clippedTitle));
+        const styledTitle = isSelected
+          ? theme.fg("accent", clippedTitle)
+          : theme.fg("text", clippedTitle);
+        const activityBudget = availableForLeft - titleColWidth - 2;
+        const activity = describeSubagentActivity(
+          snap,
+          now,
+          this.thinkingCache,
+        );
+        const styledActivity = formatSubagentActivity(
+          activity,
+          theme,
+          activityBudget,
+        );
+        left = styledActivity
+          ? `${prefix}${styledTitle}${" ".repeat(titlePad)}  ${styledActivity}`
+          : `${prefix}${styledTitle}`;
+      } else {
+        const clippedTitle = truncateToWidth(safeTitle, availableForLeft, "…");
+        const styledTitle = isSelected
+          ? theme.fg("accent", clippedTitle)
+          : theme.fg("text", clippedTitle);
+        left = `${prefix}${styledTitle}`;
+      }
+
       const gap = right
         ? Math.max(1, width - visibleWidth(left) - rightWidth)
         : 0;
