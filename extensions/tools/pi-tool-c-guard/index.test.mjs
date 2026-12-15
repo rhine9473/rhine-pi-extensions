@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,10 +28,14 @@ const jiti = createJiti(import.meta.url, {
 const {
   default: piToolCGuardExtension,
   detectFileEol,
+  filterGuardResultByChangedLines,
   findNearestGuardConfig,
+  getGitChangedLinesSinceHead,
   hasSkillLoadedInBranch,
   isCSourceFile,
   isMatchingSkillFile,
+  isTempPath,
+  parseUnifiedDiffChangedLines,
   resolvePythonRunner,
   resolveSkillPaths,
   runCGuard,
@@ -110,6 +115,8 @@ test("first read of .c/.h appends one-time reminder while preserving structuredC
   const guardCalls = [];
   const harness = createHarness({
     resolveSkill: () => ({ skillDir, skillFile, guardScript }),
+    isTempFile: () => false,
+    getChangedLines: async () => null,
     runGuard: async (scriptPath, targetAbsPath, opts) => {
       guardCalls.push({ scriptPath, targetAbsPath, opts });
       return { status: "ok", output: "", exitCode: 0 };
@@ -348,7 +355,11 @@ test("post-write hook surfaces real check_c_guard.py [ERROR] as tool error and p
   ].join("\r\n");
   fs.writeFileSync(filePath, cleanCode, "utf8");
 
-  const harness = createHarness({ resolveSkill: () => installedSkill });
+  const harness = createHarness({
+    resolveSkill: () => installedSkill,
+    isTempFile: () => false,
+    getChangedLines: async () => null,
+  });
   const ctx = { cwd: tmp, sessionManager: { getBranch: () => [] } };
   await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
 
@@ -398,4 +409,274 @@ test("post-write hook surfaces real check_c_guard.py [ERROR] as tool error and p
   const cleanRun = await runCGuard(installedSkill.guardScript, filePath, { expectEol: "crlf", cwd: tmp });
   assert.equal(cleanRun.status, "ok");
   assert.equal(cleanRun.exitCode, 0);
+});
+
+test("skips system temp directories so offline test harnesses and hal_* stubs are never blocked", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-c-guard-temp-skip-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const stubHeader = path.join(tmp, "ds2_ota_test", "stubs", "hal_system.h");
+  assert.equal(isTempPath(stubHeader), true);
+
+  // Sibling directory sharing a prefix (e.g. Temp2) must NOT match Temp.
+  const nonTempBase = path.resolve(repoRoot, "__not_a_temp_dir__");
+  const fakeTempRoot = path.join(nonTempBase, "Temp");
+  assert.equal(
+    isTempPath(path.join(fakeTempRoot, "sub", "hal_stub.h"), { TEMP: fakeTempRoot, TMP: "", TMPDIR: "" }),
+    true,
+  );
+  assert.equal(
+    isTempPath(path.join(nonTempBase, "Temp2", "app.c"), { TEMP: fakeTempRoot, TMP: "", TMPDIR: "" }),
+    false,
+  );
+
+  const skillDir = path.join(tmp, "skills", "embedded-c-style");
+  const skillFile = path.join(skillDir, "SKILL.md");
+  const guardScript = path.join(skillDir, "scripts", "check_c_guard.py");
+  fs.mkdirSync(path.dirname(guardScript), { recursive: true });
+  fs.writeFileSync(skillFile, "# skill\n", "utf8");
+  fs.writeFileSync(guardScript, "# stub\n", "utf8");
+
+  let guardRuns = 0;
+  // Uses default isTempPath (no override): files under os.tmpdir() must be skipped end-to-end.
+  const harness = createHarness({
+    resolveSkill: () => ({ skillDir, skillFile, guardScript }),
+    runGuard: async () => {
+      guardRuns++;
+      return { status: "error", output: "[ERROR] PROTECTED_PATH | x | blocked", exitCode: 1 };
+    },
+  });
+  const ctx = { cwd: tmp, sessionManager: { getBranch: () => [] } };
+  await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+  // Reading a temp .h does not emit reminder.
+  const readRes = await harness.emit(
+    "tool_result",
+    {
+      toolName: "read",
+      toolCallId: "r-tmp",
+      input: { path: stubHeader },
+      content: [{ type: "text", text: "int x;" }],
+      isError: false,
+    },
+    ctx,
+  );
+  assert.equal(readRes, undefined);
+
+  // Writing a temp hal_*.h is not blocked even before SKILL.md is loaded, and never triggers guard.
+  const writeBlock = await harness.emit(
+    "tool_call",
+    { toolName: "write", toolCallId: "w-tmp", input: { path: stubHeader } },
+    ctx,
+  );
+  assert.equal(writeBlock, undefined);
+
+  const writeRes = await harness.emit(
+    "tool_result",
+    {
+      toolName: "write",
+      toolCallId: "w-tmp",
+      input: { path: stubHeader },
+      content: [{ type: "text", text: "Wrote hal_system.h" }],
+      isError: false,
+    },
+    ctx,
+  );
+  assert.equal(writeRes, undefined);
+  assert.equal(guardRuns, 0);
+});
+
+test("parseUnifiedDiffChangedLines and filterGuardResultByChangedLines filter legacy lines while keeping file-level rules", () => {
+  const diff = [
+    "diff --git a/app/flash_if.c b/app/flash_if.c",
+    "@@ -10,0 +11,3 @@",
+    "+line11",
+    "+line12",
+    "+line13",
+    "@@ -50,2 +53,0 @@",
+    "-removed1",
+    "-removed2",
+    "@@ -80 +81 @@",
+    "-old",
+    "+new",
+  ].join("\n");
+  const changed = parseUnifiedDiffChangedLines(diff);
+  assert.deepEqual([...changed], [11, 12, 13, 81]);
+
+  const legacyOnly = {
+    status: "error",
+    exitCode: 1,
+    output: [
+      "[ERROR] DECORATIVE_DIVIDER | C:\\repo\\flash_if.c:219 | 禁用分隔条",
+      "[ERROR] MISSING_BRACE | C:\\repo\\flash_if.c:133 | 单句 if 必须保留大括号",
+      "",
+      "巡检完成：检查文件 1 个 | ERROR: 2 | WARN: 0",
+    ].join("\n"),
+  };
+  assert.deepEqual(filterGuardResultByChangedLines(legacyOnly, changed), {
+    status: "ok",
+    output: "",
+    exitCode: 0,
+  });
+
+  // File-level rules (line === 0, no :line suffix) and touched lines are preserved.
+  const mixed = {
+    status: "error",
+    exitCode: 1,
+    output: [
+      "[ERROR] EOL_MISMATCH | C:\\repo\\flash_if.c | 期望保持 CRLF",
+      "[ERROR] FORBIDDEN_ABBR | C:\\repo\\flash_if.c:12 | 禁用缩写 sig",
+      "[ERROR] MISSING_BRACE | C:\\repo\\flash_if.c:133 | 单句 if 必须保留大括号",
+      "",
+      "巡检完成：检查文件 1 个 | ERROR: 3 | WARN: 0",
+    ].join("\n"),
+  };
+  const filtered = filterGuardResultByChangedLines(mixed, changed);
+  assert.equal(filtered.status, "error");
+  assert.match(filtered.output, /EOL_MISMATCH/);
+  assert.match(filtered.output, /FORBIDDEN_ABBR.*:12/);
+  assert.doesNotMatch(filtered.output, /MISSING_BRACE.*:133/);
+  assert.match(filtered.output, /ERROR: 2 \| WARN: 0（已忽略 1 条老文件未改动行历史问题）/);
+
+  // Unstructured output (e.g. crash traceback) is preserved verbatim.
+  const crash = { status: "error", exitCode: 1, output: "Traceback (most recent call last):\nSyntaxError" };
+  assert.deepEqual(filterGuardResultByChangedLines(crash, changed), crash);
+});
+
+test("legacy git-tracked file checks only changed lines while brand-new files enforce full-file guard", async (t) => {
+  const installedSkill = resolveSkillPaths();
+  const py = await resolvePythonRunner();
+  if (!installedSkill?.guardScript || !py) {
+    t.skip("embedded-c-style check_c_guard.py or Python 3 not available in this environment");
+    return;
+  }
+
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-c-guard-git-"));
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+
+  // Commit a legacy C file containing pre-existing style violations.
+  const legacyFile = path.join(repoDir, "legacy.c");
+  const legacyContent = [
+    "// ---------------- old divider ----------------",
+    "static int old_helper(int x) {",
+    "    if (x > 0) return x;",
+    "    return 0;",
+    "}",
+    "",
+    "int legacy_entry(int value)",
+    "{",
+    "    return old_helper(value);",
+    "}",
+    "",
+  ].join("\n");
+  fs.writeFileSync(legacyFile, legacyContent, "utf8");
+  execFileSync("git", ["add", "legacy.c"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init legacy"], { cwd: repoDir, stdio: "ignore" });
+
+  const harness = createHarness({
+    resolveSkill: () => installedSkill,
+    isTempFile: () => false,
+  });
+  const ctx = { cwd: repoDir, sessionManager: { getBranch: () => [] } };
+  await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+  await harness.emit(
+    "tool_result",
+    {
+      toolName: "read",
+      toolCallId: "r-skill",
+      input: { path: installedSkill.skillFile },
+      content: [{ type: "text", text: "skill" }],
+      isError: false,
+    },
+    ctx,
+  );
+
+  // Case A: Small clean bugfix on legacy file -> legacy violations on untouched lines do NOT fail edit.
+  assert.equal(
+    await harness.emit(
+      "tool_call",
+      { toolName: "edit", toolCallId: "e-clean", input: { path: legacyFile } },
+      ctx,
+    ),
+    undefined,
+  );
+  const cleanFixed = legacyContent.replace(
+    "    return old_helper(value);",
+    "    if (value < 0)\n    {\n        return 0;\n    }\n    return old_helper(value);",
+  );
+  fs.writeFileSync(legacyFile, cleanFixed, "utf8");
+  const cleanEditRes = await harness.emit(
+    "tool_result",
+    {
+      toolName: "edit",
+      toolCallId: "e-clean",
+      input: { path: legacyFile },
+      content: [{ type: "text", text: "Edited legacy.c" }],
+      isError: false,
+    },
+    ctx,
+  );
+  assert.equal(cleanEditRes, undefined, "untouched legacy style debt should not fail a clean surgical edit");
+
+  // Case B: Introducing a new violation on a changed line in legacy.c IS caught, without legacy noise.
+  assert.equal(
+    await harness.emit(
+      "tool_call",
+      { toolName: "edit", toolCallId: "e-new-bad", input: { path: legacyFile } },
+      ctx,
+    ),
+    undefined,
+  );
+  const badFixed = legacyContent.replace(
+    "    return old_helper(value);",
+    "    int sig = value;\n    return old_helper(sig);",
+  );
+  fs.writeFileSync(legacyFile, badFixed, "utf8");
+  const badEditRes = await harness.emit(
+    "tool_result",
+    {
+      toolName: "edit",
+      toolCallId: "e-new-bad",
+      input: { path: legacyFile },
+      content: [{ type: "text", text: "Edited legacy.c" }],
+      isError: false,
+    },
+    ctx,
+  );
+  assert.ok(badEditRes);
+  assert.equal(badEditRes.isError, true);
+  assert.match(badEditRes.content[1].text, /FORBIDDEN_ABBR/);
+  assert.doesNotMatch(badEditRes.content[1].text, /DECORATIVE_DIVIDER/);
+  assert.match(badEditRes.content[1].text, /已忽略 \d+ 条老文件未改动行历史问题/);
+
+  // Case C: Brand-new untracked file (not in HEAD) still receives full-file strict checking.
+  const brandNewFile = path.join(repoDir, "brand_new.c");
+  assert.equal(await getGitChangedLinesSinceHead(brandNewFile), null);
+  assert.equal(
+    await harness.emit(
+      "tool_call",
+      { toolName: "write", toolCallId: "w-new", input: { path: brandNewFile } },
+      ctx,
+    ),
+    undefined,
+  );
+  fs.writeFileSync(brandNewFile, "static int bad_new(void) {\n    return 1;\n}\n", "utf8");
+  const newFileRes = await harness.emit(
+    "tool_result",
+    {
+      toolName: "write",
+      toolCallId: "w-new",
+      input: { path: brandNewFile },
+      content: [{ type: "text", text: "Wrote brand_new.c" }],
+      isError: false,
+    },
+    ctx,
+  );
+  assert.ok(newFileRes);
+  assert.equal(newFileRes.isError, true);
+  assert.match(newFileRes.content[1].text, /STATIC_PREFIX|BRACE_NEWLINE/);
 });

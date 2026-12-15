@@ -8,14 +8,20 @@
  * - After a successful `edit`/`write` on any `.c`/`.h` file, automatically runs
  *   `embedded-c-style/scripts/check_c_guard.py` (preserving pre-edit EOL and
  *   nearest `.c-guard.json` rules) and surfaces `[ERROR]` results as tool errors.
+ *   For legacy files already tracked in Git `HEAD`, line-scoped issues are
+ *   filtered to lines added/modified since `HEAD` (while keeping file-level
+ *   checks like EOL and protected paths intact); new files receive full-file
+ *   checking.
+ * - Files inside system temp directories (`%TEMP%` / `os.tmpdir()`) are skipped
+ *   so offline verification harnesses and hardware stubs are never blocked.
  *
  * Silently becomes a no-op when `embedded-c-style` is not installed locally.
  */
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const EMBEDDED_C_SKILL_NAME = "embedded-c-style";
@@ -63,13 +69,79 @@ export function resolveToolPath(rawPath: string, cwd?: string): string {
 }
 
 export function normalizePathForCompare(filePath: string): string {
-  let resolved = resolve(filePath);
+  const abs = resolve(filePath);
+  let resolved = abs;
   try {
-    resolved = realpathSync(resolved);
+    resolved = realpathSync(abs);
   } catch {
-    // Keep logical path when target does not exist yet.
+    // Target may not exist yet; resolve nearest existing ancestor to handle
+    // symlinks and Windows 8.3 short paths (e.g. VEMMTE~1) consistently.
+    const suffixParts: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      suffixParts.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+      cur = parent;
+      if (existsSync(cur)) {
+        try {
+          resolved = join(realpathSync(cur), ...suffixParts);
+        } catch {
+          resolved = abs;
+        }
+        break;
+      }
+    }
   }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function stripTrailingSep(p: string): string {
+  if (p.length <= 1) return p;
+  if (process.platform === "win32" && /^[a-z]:[\\/]$/i.test(p)) return p;
+  return p.replace(/[\\/]+$/, "");
+}
+
+export function isTempPath(
+  absPath: string,
+  env: Record<string, string | undefined> = process.env,
+  extraRoots: readonly string[] = [],
+): boolean {
+  const rawRoots = [
+    tmpdir(),
+    env.TEMP,
+    env.TMP,
+    env.TMPDIR,
+    ...extraRoots,
+  ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+
+  if (rawRoots.length === 0) return false;
+
+  const targetCandidates = new Set<string>([
+    stripTrailingSep(
+      process.platform === "win32" ? resolve(absPath).toLowerCase() : resolve(absPath),
+    ),
+    stripTrailingSep(normalizePathForCompare(absPath)),
+  ]);
+
+  for (const root of rawRoots) {
+    const rootCandidates = [
+      stripTrailingSep(
+        process.platform === "win32" ? resolve(root).toLowerCase() : resolve(root),
+      ),
+      stripTrailingSep(normalizePathForCompare(root)),
+    ];
+    for (const normRoot of rootCandidates) {
+      if (!normRoot) continue;
+      const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+      for (const normTarget of targetCandidates) {
+        if (normTarget === normRoot || normTarget.startsWith(prefix)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export function resolveSkillPaths(
@@ -302,10 +374,167 @@ export async function resolvePythonRunner(): Promise<PythonRunner | null> {
   return null;
 }
 
+const GUARD_ISSUE_RE = /^\[(ERROR|WARN)\]\s+([A-Z0-9_]+)\s+\|\s+(.+?)\s+\|\s+(.*)$/;
+const GUARD_SUMMARY_RE = /^巡检完成：/;
+
+export function parseUnifiedDiffChangedLines(diffText: string): Set<number> {
+  const changed = new Set<number>();
+  const hunkRe = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm;
+  let match: RegExpExecArray | null;
+  while ((match = hunkRe.exec(diffText)) !== null) {
+    const start = Number.parseInt(match[1], 10);
+    const count = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+    if (!Number.isFinite(start) || !Number.isFinite(count) || count <= 0) {
+      continue;
+    }
+    for (let line = start; line < start + count; line++) {
+      changed.add(line);
+    }
+  }
+  return changed;
+}
+
+/**
+ * For a file already tracked in HEAD, return the set of 1-based line numbers
+ * added or modified relative to HEAD. Returns `null` for untracked / newly
+ * created files or files outside a git repository (meaning full-file check).
+ */
+export async function getGitChangedLinesSinceHead(
+  targetAbsPath: string,
+): Promise<Set<number> | null> {
+  const abs = resolve(targetAbsPath);
+  const dir = dirname(abs);
+  if (!existsSync(dir)) return null;
+
+  const topRes = await execAsync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+    timeout: 5_000,
+  });
+  if (topRes.exitCode !== 0 || !topRes.stdout.trim()) {
+    return null;
+  }
+
+  const repoRoot = topRes.stdout.trim();
+  const normRoot = normalizePathForCompare(repoRoot);
+  const normTarget = normalizePathForCompare(abs);
+  const rootPrefix = stripTrailingSep(normRoot).endsWith(sep)
+    ? stripTrailingSep(normRoot)
+    : `${stripTrailingSep(normRoot)}${sep}`;
+  if (!normTarget.startsWith(rootPrefix)) {
+    return null;
+  }
+
+  let realTarget = abs;
+  let realRoot = resolve(repoRoot);
+  try {
+    realTarget = realpathSync(abs);
+    realRoot = realpathSync(repoRoot);
+  } catch {
+    // Keep logical paths if realpath is unavailable.
+  }
+  const relPath = relative(realRoot, realTarget).replace(/\\/g, "/");
+  if (!relPath || relPath.startsWith("..")) {
+    return null;
+  }
+
+  // Only treat files that already exist in HEAD as legacy files; newly created
+  // files (even if staged) keep full-file checking.
+  const headCheck = await execAsync(
+    "git",
+    ["-C", realRoot, "ls-tree", "--name-only", "HEAD", "--", relPath],
+    { timeout: 5_000 },
+  );
+  if (headCheck.exitCode !== 0 || !headCheck.stdout.trim()) {
+    return null;
+  }
+
+  const diffRes = await execAsync(
+    "git",
+    ["-C", realRoot, "diff", "-U0", "HEAD", "--", relPath],
+    { timeout: 5_000 },
+  );
+  if (diffRes.exitCode !== 0) {
+    return null;
+  }
+
+  return parseUnifiedDiffChangedLines(diffRes.stdout);
+}
+
+/**
+ * Filter line-scoped guard issues to lines touched since HEAD on legacy files,
+ * while always preserving file-level issues (line === 0, e.g. PROTECTED_PATH /
+ * EOL_MISMATCH). When `changedLines` is `null` (new file or non-git), keeps
+ * the full-file result unchanged.
+ */
+export function filterGuardResultByChangedLines(
+  result: GuardRunResult,
+  changedLines: ReadonlySet<number> | null,
+): GuardRunResult {
+  if (changedLines === null) return result;
+  if (result.status !== "error" && result.status !== "warn") return result;
+
+  const rawLines = result.output.split(/\r?\n/);
+  const keptLines: string[] = [];
+  let parsedIssueCount = 0;
+  let keptErrors = 0;
+  let keptWarns = 0;
+  let ignoredLegacyCount = 0;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (GUARD_SUMMARY_RE.test(trimmed)) continue;
+
+    const match = GUARD_ISSUE_RE.exec(trimmed);
+    if (!match) {
+      keptLines.push(rawLine);
+      continue;
+    }
+
+    parsedIssueCount++;
+    const severity = match[1];
+    const loc = match[3];
+    const lineMatch = /:(\d+)$/.exec(loc);
+    const lineNo = lineMatch ? Number.parseInt(lineMatch[1], 10) : 0;
+
+    if (lineNo > 0 && !changedLines.has(lineNo)) {
+      ignoredLegacyCount++;
+      continue;
+    }
+
+    keptLines.push(trimmed);
+    if (severity === "ERROR") keptErrors++;
+    else if (severity === "WARN") keptWarns++;
+  }
+
+  // If output wasn't structured guard lines (e.g. unexpected traceback), keep verbatim.
+  if (parsedIssueCount === 0) {
+    return result;
+  }
+
+  if (keptErrors === 0 && keptWarns === 0) {
+    return { status: "ok", output: "", exitCode: 0 };
+  }
+
+  const ignoredSuffix =
+    ignoredLegacyCount > 0 ? `（已忽略 ${ignoredLegacyCount} 条老文件未改动行历史问题）` : "";
+  const summary = `巡检完成（老文件仅检改动行 + 文件级约束）：ERROR: ${keptErrors} | WARN: ${keptWarns}${ignoredSuffix}`;
+  const output = `${keptLines.join("\n")}\n\n${summary}`;
+
+  if (keptErrors > 0) {
+    return { status: "error", output, exitCode: 1 };
+  }
+  return { status: "warn", output, exitCode: 0 };
+}
+
 export async function runCGuard(
   scriptPath: string,
   targetAbsPath: string,
-  options: { expectEol?: "lf" | "crlf" | null; extraRulesPath?: string | null; cwd?: string } = {},
+  options: {
+    expectEol?: "lf" | "crlf" | null;
+    extraRulesPath?: string | null;
+    cwd?: string;
+    changedLines?: ReadonlySet<number> | null;
+  } = {},
 ): Promise<GuardRunResult> {
   const runner = await resolvePythonRunner();
   if (!runner) {
@@ -332,18 +561,23 @@ export async function runCGuard(
 
   const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n").trim();
 
+  let rawResult: GuardRunResult;
   if (res.exitCode === 0) {
     if (output.includes("[WARN]")) {
-      return { status: "warn", output, exitCode: 0 };
+      rawResult = { status: "warn", output, exitCode: 0 };
+    } else {
+      rawResult = { status: "ok", output, exitCode: 0 };
     }
-    return { status: "ok", output, exitCode: 0 };
+  } else if (res.exitCode === 1) {
+    rawResult = { status: "error", output, exitCode: 1 };
+  } else {
+    rawResult = { status: "skipped", output, exitCode: res.exitCode };
   }
 
-  if (res.exitCode === 1) {
-    return { status: "error", output, exitCode: 1 };
+  if (options.changedLines !== undefined) {
+    return filterGuardResultByChangedLines(rawResult, options.changedLines);
   }
-
-  return { status: "skipped", output, exitCode: res.exitCode };
+  return rawResult;
 }
 
 export function formatReadReminder(skillFile: string): string {
@@ -357,6 +591,8 @@ export function formatBlockReason(skillFile: string): string {
 export interface CGuardExtensionOptions {
   resolveSkill?: () => SkillPaths | null;
   runGuard?: typeof runCGuard;
+  isTempFile?: (absPath: string) => boolean;
+  getChangedLines?: (absPath: string) => Promise<Set<number> | null>;
 }
 
 export default function piToolCGuardExtension(
@@ -365,6 +601,8 @@ export default function piToolCGuardExtension(
 ) {
   const getSkill = options.resolveSkill ?? (() => resolveSkillPaths());
   const executeGuard = options.runGuard ?? runCGuard;
+  const checkTempPath = options.isTempFile ?? ((absPath: string) => isTempPath(absPath));
+  const resolveChangedLines = options.getChangedLines ?? getGitChangedLinesSinceHead;
 
   let skillLoaded = false;
   let readReminderSent = false;
@@ -423,6 +661,9 @@ export default function piToolCGuardExtension(
     const rawPath = typeof event.input?.path === "string" ? event.input.path : "";
     if (!rawPath || !isCSourceFile(rawPath)) return;
 
+    const absPath = resolveToolPath(rawPath, ctx?.cwd);
+    if (checkTempPath(absPath)) return;
+
     const skill = getSkill();
     if (!skill) return;
 
@@ -433,7 +674,6 @@ export default function piToolCGuardExtension(
       };
     }
 
-    const absPath = resolveToolPath(rawPath, ctx?.cwd);
     pendingWrites.set(event.toolCallId, {
       absPath,
       expectEol: detectFileEol(absPath),
@@ -459,6 +699,8 @@ export default function piToolCGuardExtension(
       if (event.parentToolCallId) return;
 
       if (!skillLoaded && !readReminderSent && isCSourceFile(rawPath)) {
+        const absPath = resolveToolPath(rawPath, ctx?.cwd);
+        if (checkTempPath(absPath)) return;
         readReminderSent = true;
         return {
           content: [
@@ -488,11 +730,13 @@ export default function piToolCGuardExtension(
     if (!skill?.guardScript) return;
 
     const extraRulesPath = findNearestGuardConfig(pending.absPath);
-    const guardResult = await executeGuard(skill.guardScript, pending.absPath, {
+    const changedLines = await resolveChangedLines(pending.absPath);
+    const rawGuardResult = await executeGuard(skill.guardScript, pending.absPath, {
       expectEol: pending.expectEol,
       extraRulesPath,
       cwd: pending.cwd,
     });
+    const guardResult = filterGuardResultByChangedLines(rawGuardResult, changedLines);
 
     if (guardResult.status === "error") {
       return {
