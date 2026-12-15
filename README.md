@@ -53,6 +53,7 @@ pi update --extensions
 | :--- | :--- | :--- |
 | **`pi-tool-subagents`** | `/subagents` · `/btw` | 独立上下文子代理调度与后台并发执行，支持 `worktree` 隔离、进度监控与结果自动回传（附带 `subagents` skill） |
 | **`pi-tool-bash-timeout`** | 自动生效 | 为非交互式子任务的 Bash 与 PowerShell 命令增加 120 秒自动超时兜底，防止进程挂死 |
+| **`pi-tool-c-guard`** | 自动生效 | 嵌入式 C（`.c`/`.h`）Harness 门禁：首次 `read` 轻量提醒加载 `embedded-c-style`，`edit`/`write` 前强制先读规范，落盘后自动运行 `check_c_guard.py`（含原换行符与 `.c-guard.json` 校验）；未安装该 skill 时静默跳过 |
 
 ---
 
