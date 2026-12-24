@@ -83,11 +83,18 @@ export interface ScrollOrigin {
   readonly itemIndex: number;
 }
 
+type ChildLinesEntry =
+  | { readonly kind: "lines"; readonly lines: readonly string[] }
+  | { readonly kind: "nested"; readonly childLines: ChildLinesCache };
+
 interface ChildLinesCache {
   readonly width: number;
   readonly children: readonly unknown[];
-  readonly parts: readonly (readonly string[])[];
-  readonly lines: readonly string[];
+  // Pi <= 1.10.0 stores rendered child arrays in `parts`; Pi >= 1.11.0 uses `entries`.
+  readonly parts?: readonly (readonly string[])[];
+  readonly entries?: readonly ChildLinesEntry[];
+  readonly lines?: readonly string[];
+  readonly height?: number;
 }
 
 interface ContainerLike {
@@ -292,21 +299,68 @@ function summarizeTurnAssistantParts(
   return "";
 }
 
-function walkContainerLines(
-  container: ContainerLike | undefined,
+function collectCacheKeys(rootChildLines: ChildLinesCache): (ChildLinesCache | undefined)[] {
+  const keys: (ChildLinesCache | undefined)[] = [rootChildLines];
+  if (Array.isArray(rootChildLines.entries)) {
+    for (let i = 0; i < rootChildLines.entries.length; i++) {
+      const entry = rootChildLines.entries[i];
+      if (entry?.kind === "nested" && entry.childLines) {
+        keys.push(entry.childLines);
+      } else {
+        const child = rootChildLines.children[i];
+        if (child && typeof child === "object" && (child as ContainerLike).childLines) {
+          keys.push((child as ContainerLike).childLines);
+        }
+      }
+    }
+    return keys;
+  }
+  for (const child of rootChildLines.children) {
+    if (child && typeof child === "object" && (child as ContainerLike).childLines) {
+      keys.push((child as ContainerLike).childLines);
+    }
+  }
+  return keys;
+}
+
+function walkChildLines(
+  cl: ChildLinesCache | undefined,
   baseRow: number,
   visit: (child: unknown, startRow: number, height: number) => boolean,
 ): number {
-  const cl = container?.childLines;
-  if (!cl || !Array.isArray(cl.children) || !Array.isArray(cl.parts)) return baseRow;
+  if (!cl || !Array.isArray(cl.children)) return baseRow;
   let row = baseRow;
+  if (Array.isArray(cl.entries)) {
+    for (let i = 0; i < cl.children.length; i++) {
+      const child = cl.children[i];
+      const entry = cl.entries[i];
+      if (entry?.kind === "nested") {
+        const nested = entry.childLines;
+        const height = typeof nested?.height === "number" ? nested.height : 0;
+        const consumed = visit(child, row, height);
+        if (!consumed && nested) {
+          walkChildLines(nested, row, visit);
+        }
+        row += height;
+      } else {
+        const height = entry?.kind === "lines" && Array.isArray(entry.lines) ? entry.lines.length : 0;
+        const consumed = visit(child, row, height);
+        if (!consumed && child && typeof child === "object" && (child as ContainerLike).childLines) {
+          walkChildLines((child as ContainerLike).childLines, row, visit);
+        }
+        row += height;
+      }
+    }
+    return row;
+  }
+  if (!Array.isArray(cl.parts)) return baseRow;
   for (let i = 0; i < cl.children.length; i++) {
     const child = cl.children[i];
     const part = cl.parts[i];
     const height = Array.isArray(part) ? part.length : 0;
     const consumed = visit(child, row, height);
     if (!consumed && child && typeof child === "object" && (child as ContainerLike).childLines) {
-      walkContainerLines(child as ContainerLike, row, visit);
+      walkChildLines((child as ContainerLike).childLines, row, visit);
     }
     row += height;
   }
@@ -321,9 +375,9 @@ export interface ExtractedIndex {
 }
 
 /**
- * Walk the live ScrollView's rendered Container tree (`childLines.parts`) so turn
- * row numbers match the screen 1:1 after compaction, skill expansion, `!` bash
- * outputs, or `/tree` branch switches.
+ * Walk the live ScrollView's rendered Container tree (`childLines.entries` on Pi >= 1.11.0,
+ * `childLines.parts` on older Pi) so turn row numbers match the screen 1:1 after compaction,
+ * skill expansion, `!` bash outputs, or `/tree` branch switches.
  */
 export function extractIndexFromScrollView(scrollView: ScrollViewLike): ExtractedIndex {
   const root = scrollView.child;
@@ -331,12 +385,7 @@ export function extractIndexFromScrollView(scrollView: ScrollViewLike): Extracte
     return { items: [], turnCount: 0, totalHeight: 0, cacheKeys: [] };
   }
 
-  const cacheKeys: (ChildLinesCache | undefined)[] = [root.childLines];
-  for (const child of root.childLines.children) {
-    if (child && typeof child === "object" && (child as ContainerLike).childLines) {
-      cacheKeys.push((child as ContainerLike).childLines);
-    }
-  }
+  const cacheKeys = collectCacheKeys(root.childLines);
 
   interface MutableTurn {
     kind: "turn";
@@ -357,7 +406,7 @@ export function extractIndexFromScrollView(scrollView: ScrollViewLike): Extracte
   let turnNumber = 0;
   let activeTurn: MutableTurn | undefined;
 
-  const totalHeight = walkContainerLines(root, 0, (child, startRow, height) => {
+  const totalHeight = walkChildLines(root.childLines, 0, (child, startRow, height) => {
     if (isCompactionNode(child)) {
       activeTurn = undefined;
       rawItems.push({
@@ -951,12 +1000,7 @@ export default function piUiTurnIndexExtension(pi: ExtensionAPI) {
     const getFreshIndex = (scrollView: ScrollViewLike): ExtractedIndex => {
       const root = scrollView.child;
       if (cachedIndex && root?.childLines) {
-        const currentKeys: (ChildLinesCache | undefined)[] = [root.childLines];
-        for (const child of root.childLines.children) {
-          if (child && typeof child === "object" && (child as ContainerLike).childLines) {
-            currentKeys.push((child as ContainerLike).childLines);
-          }
-        }
+        const currentKeys = collectCacheKeys(root.childLines);
         if (sameCacheKeys(cachedIndex.cacheKeys, currentKeys)) {
           return cachedIndex;
         }
