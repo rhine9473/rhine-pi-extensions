@@ -210,3 +210,54 @@ test("only activates in TUI mode and cleanly restores native prototypes on sessi
   assert.doesNotMatch(restored, /╭─/);
   assert.match(restored, /\[skill\] demo/);
 });
+
+test("in-process headless child session start/shutdown and stale parent shutdown do not unpatch active TUI cards", async (t) => {
+  t.after(() => uninstallSystemCards());
+
+  const makeSession = () => {
+    const listeners = new Map();
+    piUiSystemCardsExtension({
+      on(event, fn) {
+        listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+      },
+    });
+    return async (event, ctx = {}) => {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn({}, ctx);
+      }
+    };
+  };
+
+  const mdTheme = getMarkdownTheme();
+  const compaction = new CompactionSummaryMessageComponent(
+    { tokensBefore: 716684, summary: "已压缩阶段成果。" },
+    mdTheme,
+    1,
+  );
+
+  const parentEmit = makeSession();
+  const childEmit = makeSession();
+  const reloadedParentEmit = makeSession();
+
+  // Parent TUI installs translucent compaction card
+  await parentEmit("session_start", { mode: "tui", hasUI: true, ui: { theme } });
+  assert.match(assertTranslucentCard(compaction.render(84), 84), /上下文压缩/);
+
+  // In-process subagent (print / no UI) starts and later shuts down: parent card must stay patched
+  await childEmit("session_start", { mode: "print", hasUI: false, ui: { theme } });
+  assert.match(assertTranslucentCard(compaction.render(84), 84), /已压缩 716,684 tokens 上下文/);
+
+  await childEmit("session_shutdown", { mode: "print", hasUI: false });
+  assert.match(assertTranslucentCard(compaction.render(84), 84), /已压缩 716,684 tokens 上下文/);
+
+  // Overlapping reload: new TUI session takes ownership before old TUI shuts down
+  await reloadedParentEmit("session_start", { mode: "tui", hasUI: true, ui: { theme } });
+  await parentEmit("session_shutdown", { mode: "tui", hasUI: true });
+  assert.match(assertTranslucentCard(compaction.render(84), 84), /上下文压缩/);
+
+  // Only the active TUI owner's shutdown restores native rendering
+  await reloadedParentEmit("session_shutdown", { mode: "tui", hasUI: true });
+  const restored = compaction.render(84).map(stripVTControlCharacters).join("\n");
+  assert.doesNotMatch(restored, /╭─/);
+  assert.match(restored, /\[compaction\]/);
+});

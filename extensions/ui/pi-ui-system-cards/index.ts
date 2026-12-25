@@ -42,6 +42,7 @@ interface SavedProtoPatch {
 }
 
 interface InstalledState {
+  owner?: symbol;
   patches: SavedProtoPatch[];
 }
 
@@ -220,7 +221,7 @@ function restorePatch(patch: SavedProtoPatch): void {
   }
 }
 
-export function installSystemCards(getTheme: () => Theme | undefined): void {
+export function installSystemCards(getTheme: () => Theme | undefined, owner?: symbol): void {
   const registry = globalThis as Record<string | symbol, unknown>;
   if (registry[PATCH_KEY]) {
     uninstallSystemCards();
@@ -515,13 +516,14 @@ export function installSystemCards(getTheme: () => Theme | undefined): void {
     ),
   );
 
-  registry[PATCH_KEY] = { patches } satisfies InstalledState;
+  registry[PATCH_KEY] = { owner, patches } satisfies InstalledState;
 }
 
-export function uninstallSystemCards(): void {
+export function uninstallSystemCards(owner?: symbol): void {
   const registry = globalThis as Record<string | symbol, unknown>;
   const saved = registry[PATCH_KEY] as InstalledState | undefined;
   if (!saved) return;
+  if (owner !== undefined && saved.owner !== owner) return;
   for (const patch of saved.patches) {
     restorePatch(patch);
   }
@@ -529,20 +531,21 @@ export function uninstallSystemCards(): void {
 }
 
 export default function piUiSystemCardsExtension(pi: ExtensionAPI) {
-  let activeTheme: Theme | undefined;
+  const owner = Symbol("pi-ui-system-cards-session");
+  let themeGetter: (() => Theme | undefined) | undefined;
 
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui" || !ctx.hasUI) {
-      activeTheme = undefined;
-      uninstallSystemCards();
+      themeGetter = undefined;
+      uninstallSystemCards(owner);
       return;
     }
-    activeTheme = ctx.ui.theme;
-    installSystemCards(() => activeTheme);
+    themeGetter = () => ctx.ui.theme;
+    installSystemCards(() => themeGetter?.(), owner);
   });
 
   pi.on("session_shutdown", () => {
-    activeTheme = undefined;
-    uninstallSystemCards();
+    themeGetter = undefined;
+    uninstallSystemCards(owner);
   });
 }

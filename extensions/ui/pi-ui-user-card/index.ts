@@ -22,6 +22,7 @@ const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
 interface SavedDescriptors {
+  owner?: symbol;
   renderDesc: PropertyDescriptor | undefined;
   invalidateDesc: PropertyDescriptor | undefined;
   renderWrapper: (width: number) => string[];
@@ -58,7 +59,7 @@ function padToWidth(line: string, targetWidth: number): string {
   return w >= targetWidth ? clipped : `${clipped}${" ".repeat(targetWidth - w)}`;
 }
 
-export function installUserCard(getTheme: () => Theme | undefined): void {
+export function installUserCard(getTheme: () => Theme | undefined, owner?: symbol): void {
   const proto = UserMessageComponent.prototype as unknown as Record<string | symbol, unknown>;
   if (proto[PATCH_KEY]) {
     uninstallUserCard();
@@ -163,6 +164,7 @@ export function installUserCard(getTheme: () => Theme | undefined): void {
   }
 
   proto[PATCH_KEY] = {
+    owner,
     renderDesc,
     invalidateDesc,
     renderWrapper,
@@ -183,10 +185,11 @@ export function installUserCard(getTheme: () => Theme | undefined): void {
   });
 }
 
-export function uninstallUserCard(): void {
+export function uninstallUserCard(owner?: symbol): void {
   const proto = UserMessageComponent.prototype as unknown as Record<string | symbol, unknown>;
   const saved = proto[PATCH_KEY] as SavedDescriptors | undefined;
   if (!saved) return;
+  if (owner !== undefined && saved.owner !== owner) return;
 
   if (proto.render === saved.renderWrapper) {
     if (saved.renderDesc) Object.defineProperty(proto, "render", saved.renderDesc);
@@ -200,16 +203,21 @@ export function uninstallUserCard(): void {
 }
 
 export default function piUiUserCardExtension(pi: ExtensionAPI) {
+  const owner = Symbol("pi-ui-user-card-session");
   let themeGetter: (() => Theme | undefined) | undefined;
 
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    if (ctx.mode !== "tui" || !ctx.hasUI) {
+      themeGetter = undefined;
+      uninstallUserCard(owner);
+      return;
+    }
     themeGetter = () => ctx.ui.theme;
-    installUserCard(() => themeGetter?.());
+    installUserCard(() => themeGetter?.(), owner);
   });
 
   pi.on("session_shutdown", () => {
     themeGetter = undefined;
-    uninstallUserCard();
+    uninstallUserCard(owner);
   });
 }

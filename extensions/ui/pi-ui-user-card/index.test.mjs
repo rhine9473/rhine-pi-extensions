@@ -125,3 +125,37 @@ test("preserves pi-ui-input-fold transformer and only activates in TUI mode", as
   const rpcComp = new UserMessageComponent("hello", getMarkdownTheme(), 1);
   assert.match(stripOscAndAnsi(rpcComp.render(80)[0]), /^\s*$/);
 });
+
+test("in-process headless child session start/shutdown does not unpatch active TUI user cards", async (t) => {
+  t.after(() => uninstallUserCard());
+
+  const makeSession = () => {
+    const listeners = new Map();
+    piUiUserCardExtension({
+      on(ev, fn) {
+        listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+      },
+    });
+    return async (ev, ctx = {}) => {
+      for (const fn of listeners.get(ev) ?? []) {
+        await fn({}, ctx);
+      }
+    };
+  };
+
+  const parentEmit = makeSession();
+  const childEmit = makeSession();
+  const sample = new UserMessageComponent("hello", getMarkdownTheme(), 1);
+
+  await parentEmit("session_start", { mode: "tui", hasUI: true, ui: { theme: themeMod.theme } });
+  assert.match(stripOscAndAnsi(sample.render(80)[0]), /^ ╭─ ❯ 你 /);
+
+  await childEmit("session_start", { mode: "print", hasUI: false, ui: { theme: themeMod.theme } });
+  assert.match(stripOscAndAnsi(sample.render(80)[0]), /^ ╭─ ❯ 你 /);
+
+  await childEmit("session_shutdown", { mode: "print", hasUI: false });
+  assert.match(stripOscAndAnsi(sample.render(80)[0]), /^ ╭─ ❯ 你 /);
+
+  await parentEmit("session_shutdown", { mode: "tui", hasUI: true });
+  assert.match(stripOscAndAnsi(sample.render(80)[0]), /^\s*$/);
+});
