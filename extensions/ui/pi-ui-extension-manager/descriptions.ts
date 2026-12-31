@@ -12,6 +12,10 @@ const local = {
   'extension-manager/index.ts': '集中浏览本地和 Git/npm 扩展，查看用途和状态，切换单项或整包开关，以及更新和卸载已有包。',
   'mermaid-inline/index.ts': '把回复中的 Mermaid 图表转成终端内可读的字符图，并根据终端宽度调整布局。',
   'smart-models.ts': '按实际上游来源分组选择模型，支持搜索、最近使用，以及 /models、/m 和 Alt+M 快捷入口。',
+  'magpie.ts': '由 Magpie 自动维护，向 Pi 注册本地决策模型与图像生成模型（供 codemode 调用）。',
+  'orca-agent-status.ts': '由 Orca 终端自动维护，向宿主同步当前会话状态、工具进度、草稿输入与子代理列表。',
+  'orca-prefill.ts': '由 Orca 终端自动维护，启动会话时自动将预填提示词写入 Pi 输入框。',
+  'orca-titlebar-spinner.ts': '由 Orca 终端自动维护，在终端标题栏实时显示 Pi 的运行状态与旋转指示器。',
 };
 const openpi = {
   'ai-providers': '通过 OAuth 接入 Cursor 和 Google Antigravity 模型，登录并选中后使用。',
@@ -50,7 +54,7 @@ const persona = {
   'extensions/ui/pi-ui-footer/index.ts': '用官方 setFooter 替换底部状态栏为极简透明单行细线底栏，展示目录、分支、模型、细线上下文进度条与对话成本。',
   'extensions/ui/pi-ui-extension-manager/index.ts': '通过 /extension-manager 打开全屏中文管理器，集中浏览、搜索、启停、更新和卸载扩展与包。',
   'extensions/ui/pi-ui-smart-models/index.ts': '通过 /models、/m 或 Alt+M 按真实上游分组搜索和切换模型，自动记忆每个模型的思考等级。',
-  'extensions/ui/pi-ui-sessions/index.ts': '通过 /sessions 打开双栏历史会话浏览器，支持实时对话与代码变更预览、删会话、切工作区和子代理。',
+  'extensions/ui/pi-ui-sessions/index.ts': '通过 /sessions 或 Alt+S 打开双栏历史会话浏览器，支持实时对话与代码变更预览、删会话、切工作区和子代理。',
   'extensions/ui/pi-ui-turn-time/index.ts': '在每轮回答结束后显示极简全宽细分割线与总耗时（如 ── ✓ 耗时 1m24s ──）。',
   'extensions/ui/pi-ui-turn-index/index.ts': '在全屏上翻历史对话时于右侧显示 1 列极简轮次刻度轨，悬停展开鱼眼波浪与透明预览卡片，支持点击跳转、拖动预览和一键回原处。',
   'extensions/ui/pi-ui-input-fold/index.ts': '自动折叠终端里过长的粘贴日志和代码，防止刷屏；模型仍会收到完整原文。',
@@ -58,6 +62,21 @@ const persona = {
   'extensions/tools/pi-tool-subagents/index.ts': '通过 /subagents、/btw 和后台子代理工具并发分派独立任务，支持进度追踪与结果自动回传。',
   'extensions/tools/pi-tool-bash-timeout/index.ts': '为非交互/子代理会话里未指定超时的 Bash 与 PowerShell 命令设置 120 秒上限，防止任务无限挂死。',
 };
+
+const embedded = {
+  'extensions/pi-tool-c-guard/index.ts': '嵌入式 C（.c/.h）研发门禁：编辑前校验规范技能加载与底层受保护目录授权，写入后自动运行 check_c_guard 巡检。',
+  'extensions/pi-tool-lceda-audit/index.ts': '嘉立创 EDA 专业版全量审查工具与门禁：提供 lceda_inspect 确定性解析原理图/PCB/网表与间距碰撞，并拦截未审计直接下结论。',
+};
+const knownPackages = [
+  {
+    match: /^npm:@narumitw\/pi-sync(?:@[^\s]+)?$/i,
+    description: '通过 Git、WebDAV、Cloudflare R2 或 S3 兼容存储跨设备同步 Pi 配置与扩展资源（/sync）。',
+    extensions: {
+      'dist/index.ts': '通过 /sync 将 Pi 配置、技能与扩展经由 Git、WebDAV、Cloudflare R2 或 S3 兼容存储跨设备同步。',
+      'dist/index.js': '通过 /sync 将 Pi 配置、技能与扩展经由 Git、WebDAV、Cloudflare R2 或 S3 兼容存储跨设备同步。',
+    },
+  },
+];
 
 function readHead(file) {
   let fd;
@@ -82,7 +101,11 @@ function manifestDescription(root) {
 }
 
 export function packageDescription(pkg) {
-  return manifestDescription(pkg.installedPath);
+  if (typeof pkg?.source === 'string') {
+    const known = knownPackages.find((item) => item.match.test(pkg.source));
+    if (known) return known.description;
+  }
+  return manifestDescription(pkg?.installedPath);
 }
 
 function documentedDescription(file) {
@@ -127,8 +150,28 @@ export function resourceDescription(resource, agentDir) {
       .join('/');
     if (persona[relative]) return persona[relative];
   }
+  if (
+    /^(?:git:github\.com\/|https:\/\/github\.com\/)rhine9473\/rhine-pi-embedded(?:\.git)?(?:@[^\s]+)?$/i.test(
+      resource.metadata.source,
+    )
+  ) {
+    const relative = path
+      .relative(resource.metadata.packageRoot ?? resource.metadata.baseDir ?? '', resource.path)
+      .split(path.sep)
+      .join('/');
+    if (embedded[relative]) return embedded[relative];
+  }
+  const knownPkg = knownPackages.find((item) => item.match.test(resource.metadata.source ?? ''));
+  if (knownPkg) {
+    const relative = path
+      .relative(resource.metadata.packageRoot ?? resource.metadata.baseDir ?? '', resource.path)
+      .split(path.sep)
+      .join('/');
+    if (knownPkg.extensions?.[relative]) return knownPkg.extensions[relative];
+    return knownPkg.description;
+  }
   const documented = documentedDescription(resource.path);
   if (documented) return documented;
-  const description = packageDescription({ installedPath: resource.metadata.packageRoot });
+  const description = packageDescription({ source: resource.metadata.source, installedPath: resource.metadata.packageRoot });
   return description ? `所属包说明：${description}` : '暂无功能说明。';
 }

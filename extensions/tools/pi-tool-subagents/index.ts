@@ -1865,13 +1865,12 @@ export default function (
   };
 
   pi.registerCommand("btw", {
-    description:
-      "Ask a one-off side question while the main agent keeps working",
+    description: "在主助手继续工作时，另开临时旁路问题",
     handler: runByTheWay,
   });
 
   pi.registerCommand("subagents", {
-    description: "List, inspect, and take over subagents",
+    description: "查看、检查并接管后台子代理",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") {
         if (ctx.hasUI)

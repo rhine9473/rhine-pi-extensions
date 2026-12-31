@@ -1383,4 +1383,15 @@ export default function sessionsExtension(pi: ExtensionAPI) {
       await runSessionsCommand(args, ctx);
     },
   });
+
+  pi.registerShortcut(Key.alt("s"), {
+    description: "选择当前工作区的历史会话",
+    handler: (ctx) => {
+      if (!ctx.isIdle()) {
+        ctx.ui.notify("当前正在回复中，请等待结束后再按 Alt+S 打开会话列表", "info");
+        return;
+      }
+      pi.sendUserMessage("/sessions", { expandPromptTemplates: true });
+    },
+  });
 }

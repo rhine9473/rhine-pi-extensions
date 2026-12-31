@@ -56,6 +56,38 @@ test('all rhine-pi-extensions entries in package.json have non-empty description
   }
 });
 
+test('known third-party, embedded, and local host extensions resolve to Chinese descriptions', (t) => {
+  const f = fixture(t);
+  for (const name of ['magpie.ts', 'orca-agent-status.ts', 'orca-prefill.ts', 'orca-titlebar-spinner.ts']) {
+    const file = path.join(f.extensions, name);
+    fs.writeFileSync(file, '// managed\nexport default () => {}');
+    assert.match(resourceDescription(f.resource(file), f.agent), /[\u4e00-\u9fff]/);
+  }
+  const syncRoot = path.join(f.agent, 'npm/pi-sync');
+  const syncEntry = path.join(syncRoot, 'dist/index.ts');
+  fs.mkdirSync(path.dirname(syncEntry), { recursive: true });
+  fs.writeFileSync(syncEntry, 'export default () => {}');
+  fs.writeFileSync(path.join(syncRoot, 'package.json'), JSON.stringify({ description: 'English sync description' }));
+  assert.match(packageDescription({ source: 'npm:@narumitw/pi-sync', installedPath: syncRoot }), /\/sync/);
+  assert.match(
+    resourceDescription(f.resource(syncEntry, { origin: 'package', source: 'npm:@narumitw/pi-sync@0.73.3', packageRoot: syncRoot }), f.agent),
+    /\/sync/,
+  );
+
+  const embeddedRoot = path.join(f.agent, 'git/rhine-pi-embedded');
+  for (const rel of ['extensions/pi-tool-c-guard/index.ts', 'extensions/pi-tool-lceda-audit/index.ts']) {
+    const file = path.join(embeddedRoot, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '/** English JSDoc */\nexport default () => {}');
+    const desc = resourceDescription(
+      f.resource(file, { origin: 'package', source: 'git:github.com/rhine9473/rhine-pi-embedded', packageRoot: embeddedRoot }),
+      f.agent,
+    );
+    assert.match(desc, /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(desc, /English JSDoc/);
+  }
+});
+
 test('missing or malformed docs fall back honestly; license headers are not function descriptions', (t) => {
   const f = fixture(t); const root = path.join(f.extensions, 'unknown'); fs.mkdirSync(root);
   const file = path.join(root, 'index.ts');
